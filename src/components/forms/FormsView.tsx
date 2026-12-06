@@ -1,0 +1,867 @@
+import React, { useEffect, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  BarChart3,
+  Download,
+  FileSpreadsheet,
+  GripVertical,
+  Loader2,
+  Plus,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { apiFetch, fileToBase64, getAuthToken } from '../../lib/api';
+import type {
+  Activity,
+  AggregationType,
+  DashboardMetricCategory,
+  DashboardWidget,
+  FieldType,
+  FormField,
+  FormTemplate,
+  Project,
+  WidgetType,
+} from '../../types/mis';
+
+const FIELD_TYPES: { value: FieldType; label: string }[] = [
+  { value: 'TEXT', label: 'Short Text' },
+  { value: 'TEXTAREA', label: 'Long Paragraph' },
+  { value: 'NUMBER', label: 'Whole Number' },
+  { value: 'DECIMAL', label: 'Decimal Number' },
+  { value: 'DATE', label: 'Date Picker' },
+  { value: 'SELECT', label: 'Dropdown Select' },
+  { value: 'RADIO', label: 'Single Choice (Radio)' },
+  { value: 'CHECKBOX', label: 'Checkbox (Yes/No)' },
+  { value: 'GPS_LOCATION', label: 'GPS Coordinates' },
+];
+
+const WIDGET_TYPES: WidgetType[] = ['KPI_CARD', 'BAR_CHART', 'DONUT_CHART', 'LINE_CHART'];
+const METRIC_CATEGORIES: DashboardMetricCategory[] = [
+  'OUTPUT',
+  'OUTCOME',
+  'IMPACT',
+  'BENEFICIARIES',
+  'ACTIVITIES',
+  'INDICATORS',
+  'PHYSICAL_PROGRESS',
+];
+
+function slugKey(label: string, idx: number) {
+  const s = label
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return s || `field_${idx + 1}`;
+}
+
+export const FormsView: React.FC = () => {
+  const [forms, setForms] = useState<FormTemplate[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [activities, setActivities] = useState<Activity[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [builderOpen, setBuilderOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [projectId, setProjectId] = useState('');
+  const [activityId, setActivityId] = useState('');
+  const [sourceType, setSourceType] = useState<'BUILDER' | 'EXCEL_IMPORT'>('BUILDER');
+  const [fields, setFields] = useState<FormField[]>([
+    {
+      fieldKey: 'beneficiaries_reached',
+      label: 'Beneficiaries Reached',
+      fieldType: 'NUMBER',
+      isRequired: true,
+      orderIndex: 0,
+      optionsJson: null,
+    },
+  ]);
+  const [widgets, setWidgets] = useState<DashboardWidget[]>([]);
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+
+  // Bulk Upload Modal
+  const [bulkForm, setBulkForm] = useState<FormTemplate | null>(null);
+  const [bulkUploading, setBulkUploading] = useState(false);
+  const [bulkSummary, setBulkSummary] = useState<{
+    totalRows: number;
+    successRows: number;
+    failedRows: number;
+    errors: { rowNumber: number; message: string }[];
+  } | null>(null);
+
+  async function loadAll() {
+    setLoading(true);
+    setError(null);
+    try {
+      const [fRes, pRes, aRes] = await Promise.all([
+        apiFetch<{ forms: FormTemplate[] }>('/api/forms'),
+        apiFetch<{ projects: Project[] }>('/api/projects'),
+        apiFetch<{ activities: Activity[] }>('/api/activities'),
+      ]);
+      setForms(fRes.forms);
+      setProjects(pRes.projects);
+      setActivities(aRes.activities);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load forms');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadAll();
+  }, []);
+
+  function openNewBuilder() {
+    setEditingId(null);
+    setTitle('');
+    setDescription('');
+    setProjectId(projects[0]?.id ?? '');
+    setActivityId('');
+    setSourceType('BUILDER');
+    setFields([
+      {
+        fieldKey: 'beneficiaries_reached',
+        label: 'Beneficiaries Reached',
+        fieldType: 'NUMBER',
+        isRequired: true,
+        orderIndex: 0,
+        optionsJson: null,
+      },
+    ]);
+    setWidgets([
+      {
+        title: 'Total Beneficiaries Reached',
+        widgetType: 'KPI_CARD',
+        metricCategory: 'BENEFICIARIES',
+        metricFieldKey: 'beneficiaries_reached',
+        aggregation: 'SUM',
+        groupByFieldKey: null,
+        targetValue: null,
+      },
+    ]);
+    setBuilderOpen(true);
+  }
+
+  function openEditBuilder(f: FormTemplate) {
+    setEditingId(f.id);
+    setTitle(f.title);
+    setDescription(f.description ?? '');
+    setProjectId(f.projectId);
+    setActivityId(f.activityId ?? '');
+    setSourceType(f.sourceType);
+    setFields(f.fields.map((fld, idx) => ({ ...fld, orderIndex: idx })));
+    setWidgets(f.widgets);
+    setBuilderOpen(true);
+  }
+
+  async function handleExcelAutoGen(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError(null);
+    try {
+      const base64 = await fileToBase64(file);
+      const preview = await apiFetch<{
+        fields: FormField[];
+        suggestedTitle: string;
+        sampleRowCount: number;
+      }>('/api/forms/excel-preview', {
+        method: 'POST',
+        body: JSON.stringify({ base64 }),
+      });
+
+      setEditingId(null);
+      setTitle(preview.suggestedTitle || file.name.replace(/\.[^.]+$/, ''));
+      setDescription(`Auto-generated from ${file.name} (${preview.sampleRowCount} sample rows scanned)`);
+      setProjectId(projects[0]?.id ?? '');
+      setActivityId('');
+      setSourceType('EXCEL_IMPORT');
+      setFields(preview.fields);
+      const firstNum = preview.fields.find((f) => f.fieldType === 'NUMBER' || f.fieldType === 'DECIMAL');
+      setWidgets(
+        firstNum
+          ? [
+              {
+                title: `Total ${firstNum.label}`,
+                widgetType: 'KPI_CARD',
+                metricCategory: 'OUTPUT',
+                metricFieldKey: firstNum.fieldKey,
+                aggregation: 'SUM',
+              },
+            ]
+          : []
+      );
+      setBuilderOpen(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to parse spreadsheet');
+    } finally {
+      e.target.value = '';
+    }
+  }
+
+  function moveField(from: number, to: number) {
+    if (to < 0 || to >= fields.length) return;
+    const copy = [...fields];
+    const [item] = copy.splice(from, 1);
+    copy.splice(to, 0, item);
+    setFields(copy.map((f, idx) => ({ ...f, orderIndex: idx })));
+  }
+
+  async function handleSaveForm(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      const normalizedFields = fields.map((f, idx) => ({
+        ...f,
+        fieldKey: f.fieldKey || slugKey(f.label, idx),
+        orderIndex: idx,
+      }));
+      const payload = {
+        title,
+        description,
+        projectId,
+        activityId: activityId || null,
+        sourceType,
+        isPublished: true,
+        fields: normalizedFields,
+        widgets,
+      };
+      if (editingId) {
+        await apiFetch(`/api/forms/${editingId}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+      } else {
+        await apiFetch('/api/forms', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+      }
+      setBuilderOpen(false);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save custom form');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDownloadTemplate(form: FormTemplate) {
+    setError(null);
+    try {
+      const token = getAuthToken();
+      const res = await fetch(`/api/forms/${form.id}/template`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) throw new Error('Failed to download Excel template');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${form.title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-template.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Template download failed');
+    }
+  }
+
+  async function handleBulkFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file || !bulkForm) return;
+    setBulkUploading(true);
+    setBulkSummary(null);
+    setError(null);
+    try {
+      const base64 = await fileToBase64(file);
+      const res = await apiFetch<{
+        summary: {
+          totalRows: number;
+          successRows: number;
+          failedRows: number;
+          errors: { rowNumber: number; message: string }[];
+        };
+      }>('/api/submissions/bulk', {
+        method: 'POST',
+        body: JSON.stringify({
+          formId: bulkForm.id,
+          fileName: file.name,
+          base64,
+        }),
+      });
+      setBulkSummary(res.summary);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Bulk import failed');
+    } finally {
+      setBulkUploading(false);
+      e.target.value = '';
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="rounded-2xl bg-emerald-950 px-6 py-5 text-white shadow-sm flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-white">Custom MIS Forms &amp; Bulk Excel Upload</h1>
+          <p className="text-sm text-emerald-200/90 mt-0.5">
+            Build Google-Forms-style field templates, auto-generate from Excel, link dashboard widgets, and import bulk rows.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-emerald-600/60 bg-emerald-900 px-4 py-2.5 text-sm font-semibold text-emerald-100 hover:bg-emerald-800 whitespace-nowrap shrink-0 transition-colors">
+            <FileSpreadsheet className="h-4 w-4 text-emerald-300" />
+            Auto-Generate from Excel
+            <input
+              type="file"
+              accept=".xlsx,.xls,.csv"
+              onChange={handleExcelAutoGen}
+              className="hidden"
+            />
+          </label>
+          <button
+            type="button"
+            onClick={openNewBuilder}
+            className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-emerald-950 hover:bg-emerald-400 whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Plus className="h-4 w-4" />
+            Build New Form
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+          {error}
+        </div>
+      )}
+
+      {builderOpen && (
+        <form
+          onSubmit={handleSaveForm}
+          className="rounded-2xl border border-slate-200 bg-white p-6 space-y-6"
+        >
+          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+            <h2 className="text-lg font-bold text-slate-900">
+              {editingId ? 'Edit MIS Form & Linked Widgets' : 'Custom Form Builder'}
+            </h2>
+            <button
+              type="button"
+              onClick={() => setBuilderOpen(false)}
+              className="p-1 text-slate-400 hover:text-slate-700"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+            <div className="space-y-1">
+              <label htmlFor="fb-title" className="text-xs font-medium text-slate-700">
+                Form Title *
+              </label>
+              <input
+                id="fb-title"
+                required
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="e.g. Household Water Tap Survey"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="fb-proj" className="text-xs font-medium text-slate-700">
+                Linked Project *
+              </label>
+              <select
+                id="fb-proj"
+                required
+                value={projectId}
+                onChange={(e) => setProjectId(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                <option value="">Select Project *</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.code} — {p.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="fb-act" className="text-xs font-medium text-slate-700">
+                Linked Activity
+              </label>
+              <select
+                id="fb-act"
+                value={activityId}
+                onChange={(e) => setActivityId(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                <option value="">None / General</option>
+                {activities
+                  .filter((a) => !projectId || a.projectId === projectId)
+                  .map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor="fb-desc" className="text-xs font-medium text-slate-700">
+              Field Guidance / Description
+            </label>
+            <input
+              id="fb-desc"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Form Questions (Drag or use arrows to reorder)
+              </h3>
+              <button
+                type="button"
+                onClick={() =>
+                  setFields([
+                    ...fields,
+                    {
+                      fieldKey: `field_${fields.length + 1}`,
+                      label: `Question ${fields.length + 1}`,
+                      fieldType: 'TEXT',
+                      isRequired: false,
+                      orderIndex: fields.length,
+                      optionsJson: null,
+                    },
+                  ])
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add Question
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {fields.map((fld, idx) => (
+                <div
+                  key={`${fld.fieldKey}-${idx}`}
+                  draggable
+                  onDragStart={() => setDragIndex(idx)}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={() => {
+                    if (dragIndex !== null && dragIndex !== idx) {
+                      moveField(dragIndex, idx);
+                    }
+                    setDragIndex(null);
+                  }}
+                  className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <GripVertical className="h-4 w-4 text-slate-400 cursor-grab shrink-0" />
+                    <input
+                      required
+                      aria-label="Question label"
+                      value={fld.label}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setFields(
+                          fields.map((item, i) =>
+                            i === idx
+                              ? {
+                                  ...item,
+                                  label: val,
+                                  fieldKey: editingId ? item.fieldKey : slugKey(val, idx),
+                                }
+                              : item
+                          )
+                        );
+                      }}
+                      placeholder="Question label"
+                      className="flex-1 min-w-[180px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                    />
+                    <select
+                      aria-label="Field type"
+                      value={fld.fieldType}
+                      onChange={(e) =>
+                        setFields(
+                          fields.map((item, i) =>
+                            i === idx
+                              ? { ...item, fieldType: e.target.value as FieldType }
+                              : item
+                          )
+                        )
+                      }
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                    >
+                      {FIELD_TYPES.map((t) => (
+                        <option key={t.value} value={t.value}>
+                          {t.label}
+                        </option>
+                      ))}
+                    </select>
+                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 px-2">
+                      <input
+                        type="checkbox"
+                        checked={fld.isRequired}
+                        onChange={(e) =>
+                          setFields(
+                            fields.map((item, i) =>
+                              i === idx ? { ...item, isRequired: e.target.checked } : item
+                            )
+                          )
+                        }
+                      />
+                      Required
+                    </label>
+                    <button
+                      type="button"
+                      aria-label="Move question up"
+                      onClick={() => moveField(idx, idx - 1)}
+                      className="rounded p-1 text-slate-500 hover:bg-white"
+                    >
+                      <ArrowUp className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Move question down"
+                      onClick={() => moveField(idx, idx + 1)}
+                      className="rounded p-1 text-slate-500 hover:bg-white"
+                    >
+                      <ArrowDown className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Remove question"
+                      onClick={() => setFields(fields.filter((_, i) => i !== idx))}
+                      className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {(fld.fieldType === 'SELECT' || fld.fieldType === 'RADIO') && (
+                    <input
+                      value={(fld.optionsJson ?? []).join(', ')}
+                      onChange={(e) =>
+                        setFields(
+                          fields.map((item, i) =>
+                            i === idx
+                              ? {
+                                  ...item,
+                                  optionsJson: e.target.value
+                                    .split(',')
+                                    .map((s) => s.trim())
+                                    .filter(Boolean),
+                                }
+                              : item
+                          )
+                        )
+                      }
+                      placeholder="Comma-separated options (e.g. Option A, Option B)"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                    />
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-3 border-t border-slate-100 pt-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                <BarChart3 className="h-4 w-4 text-teal-700" />
+                Linked Dashboard Widgets
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setWidgets([
+                    ...widgets,
+                    {
+                      title: 'New Form Metric',
+                      widgetType: 'KPI_CARD',
+                      metricCategory: 'OUTPUT',
+                      metricFieldKey: fields[0]?.fieldKey ?? '_count',
+                      aggregation: 'SUM',
+                      groupByFieldKey: null,
+                      targetValue: null,
+                    },
+                  ])
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Link Widget
+              </button>
+            </div>
+
+            {widgets.map((w, idx) => (
+              <div
+                key={idx}
+                className="grid grid-cols-1 gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 md:grid-cols-6"
+              >
+                <input
+                  required
+                  value={w.title}
+                  onChange={(e) =>
+                    setWidgets(
+                      widgets.map((item, i) => (i === idx ? { ...item, title: e.target.value } : item))
+                    )
+                  }
+                  placeholder="Widget Title"
+                  className="md:col-span-2 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                />
+                <select
+                  value={w.widgetType}
+                  onChange={(e) =>
+                    setWidgets(
+                      widgets.map((item, i) =>
+                        i === idx ? { ...item, widgetType: e.target.value as WidgetType } : item
+                      )
+                    )
+                  }
+                  className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
+                >
+                  {WIDGET_TYPES.map((wt) => (
+                    <option key={wt} value={wt}>
+                      {wt}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={w.metricCategory}
+                  onChange={(e) =>
+                    setWidgets(
+                      widgets.map((item, i) =>
+                        i === idx
+                          ? { ...item, metricCategory: e.target.value as DashboardMetricCategory }
+                          : item
+                      )
+                    )
+                  }
+                  className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
+                >
+                  {METRIC_CATEGORIES.map((mc) => (
+                    <option key={mc} value={mc}>
+                      {mc}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={w.metricFieldKey}
+                  onChange={(e) =>
+                    setWidgets(
+                      widgets.map((item, i) =>
+                        i === idx ? { ...item, metricFieldKey: e.target.value } : item
+                      )
+                    )
+                  }
+                  className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
+                >
+                  <option value="_count">Submission Count</option>
+                  {fields.map((f) => (
+                    <option key={f.fieldKey} value={f.fieldKey}>
+                      {f.label}
+                    </option>
+                  ))}
+                </select>
+                <div className="flex items-center gap-1">
+                  <select
+                    value={w.aggregation}
+                    onChange={(e) =>
+                      setWidgets(
+                        widgets.map((item, i) =>
+                          i === idx
+                            ? { ...item, aggregation: e.target.value as AggregationType }
+                            : item
+                        )
+                      )
+                    }
+                    className="flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
+                  >
+                    <option value="SUM">SUM</option>
+                    <option value="COUNT">COUNT</option>
+                    <option value="AVG">AVG</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setWidgets(widgets.filter((_, i) => i !== idx))}
+                    className="rounded p-1.5 text-slate-400 hover:text-red-600"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setBuilderOpen(false)}
+              className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors"
+            >
+              {saving && <Loader2 className="h-4 w-4 animate-spin" />}
+              Save Form &amp; Publish
+            </button>
+          </div>
+        </form>
+      )}
+
+      {loading ? (
+        <div className="text-sm text-slate-500">Loading MIS forms...</div>
+      ) : (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          {forms.map((f) => (
+            <div
+              key={f.id}
+              className="rounded-2xl border border-emerald-100 bg-white p-5 shadow-sm hover:shadow-md transition-shadow space-y-3 flex flex-col justify-between"
+            >
+              <div className="space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-emerald-700">
+                      {f.projectCode} · {f.sourceType === 'EXCEL_IMPORT' ? 'Excel Import' : 'Form Builder'} · v{f.version}
+                    </div>
+                    <h3 className="text-base font-bold text-emerald-950">{f.title}</h3>
+                  </div>
+                  <span className="text-xs tabular-nums font-semibold text-emerald-800 bg-emerald-50 px-2.5 py-1 rounded-lg whitespace-nowrap">
+                    {f.submissionCount ?? 0} submissions
+                  </span>
+                </div>
+                {f.description && <p className="text-xs text-slate-600">{f.description}</p>}
+                <div className="text-xs text-slate-500 pt-1">
+                  {f.fields.length} questions · {f.widgets.length} linked dashboard widget(s)
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 border-t border-emerald-50 pt-3">
+                <button
+                  type="button"
+                  onClick={() => openEditBuilder(f)}
+                  className="rounded-xl border border-emerald-200 bg-emerald-50/50 px-3 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 whitespace-nowrap transition-colors"
+                >
+                  Edit Builder &amp; Widgets
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadTemplate(f)}
+                  className="inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 whitespace-nowrap transition-colors"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Excel Template
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBulkForm(f);
+                    setBulkSummary(null);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-xl bg-emerald-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-900 whitespace-nowrap transition-colors"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  Bulk Upload Rows
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {bulkForm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">Bulk Excel / CSV Import</h2>
+                <p className="text-xs text-slate-500">{bulkForm.title}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBulkForm(null)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-700 space-y-2">
+              <p>
+                1. Download the pre-formatted Excel template containing{' '}
+                <span className="font-mono">Village Name</span>,{' '}
+                <span className="font-mono">Collection Date</span>, and all question columns.
+              </p>
+              <button
+                type="button"
+                onClick={() => handleDownloadTemplate(bulkForm)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-800 hover:bg-slate-100"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Download Template (.xlsx)
+              </button>
+            </div>
+
+            <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 p-6 text-center hover:border-teal-600">
+              {bulkUploading ? (
+                <Loader2 className="h-6 w-6 animate-spin text-teal-700" />
+              ) : (
+                <Upload className="h-6 w-6 text-slate-400" />
+              )}
+              <span className="mt-2 text-sm font-semibold text-slate-800">
+                {bulkUploading ? 'Validating & Importing...' : 'Select Filled Excel or CSV File'}
+              </span>
+              <input
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                disabled={bulkUploading}
+                onChange={handleBulkFileUpload}
+                className="hidden"
+              />
+            </label>
+
+            {bulkSummary && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs space-y-2">
+                <div className="font-semibold text-slate-900">
+                  Import Summary: {bulkSummary.successRows} / {bulkSummary.totalRows} rows imported ·{' '}
+                  {bulkSummary.failedRows} failed
+                </div>
+                {bulkSummary.errors.length > 0 && (
+                  <ul className="max-h-32 overflow-y-auto space-y-1 text-red-700">
+                    {bulkSummary.errors.map((e, i) => (
+                      <li key={i}>
+                        Row {e.rowNumber}: {e.message}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

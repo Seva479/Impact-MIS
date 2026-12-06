@@ -1,0 +1,721 @@
+import React, { useEffect, useState } from 'react';
+import { FolderPlus, Loader2, Lock, MapPin, Plus, Target } from 'lucide-react';
+import { apiFetch } from '../../lib/api';
+import {
+  LEADERSHIP_ROLES,
+  type Activity,
+  type AuthUser,
+  type District,
+  type IndicatorLevel,
+  type Project,
+  type Taluka,
+  type TargetItem,
+  type Village,
+} from '../../types/mis';
+
+export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
+  const canEdit = LEADERSHIP_ROLES.includes(user.role);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [activities, setActivities] = useState<Activity[]>([]);
+  const [targets, setTargets] = useState<TargetItem[]>([]);
+  const [districts, setDistricts] = useState<District[]>([]);
+  const [talukas, setTalukas] = useState<Taluka[]>([]);
+  const [villages, setVillages] = useState<Village[]>([]);
+  const [unrestricted, setUnrestricted] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [tab, setTab] = useState<'projects' | 'targets' | 'geography'>('projects');
+  const [saving, setSaving] = useState(false);
+
+  const [projForm, setProjForm] = useState({
+    code: '',
+    name: '',
+    sector: 'WASH',
+    donorName: '',
+    totalBudget: '',
+    startDate: '2026-01-01',
+    endDate: '2026-12-31',
+  });
+
+  const [actForm, setActForm] = useState({
+    projectId: '',
+    code: '',
+    name: '',
+    unit: 'Households',
+    category: 'OUTPUT' as IndicatorLevel,
+  });
+
+  const [tgtForm, setTgtForm] = useState({
+    projectId: '',
+    activityId: '',
+    villageId: '',
+    level: 'OUTPUT' as IndicatorLevel,
+    title: '',
+    unit: 'Beneficiaries',
+    targetQuantity: '',
+    targetBeneficiaries: '',
+    periodStart: '2026-01-01',
+    periodEnd: '2026-12-31',
+  });
+
+  const [geoLevel, setGeoLevel] = useState<'DISTRICT' | 'TALUKA' | 'VILLAGE'>('VILLAGE');
+  const [geoForm, setGeoForm] = useState({
+    name: '',
+    state: 'Maharashtra',
+    districtId: '',
+    talukaId: '',
+    latitude: '18.42',
+    longitude: '73.68',
+    population: '',
+    totalHouseholds: '',
+  });
+
+  async function loadAll() {
+    setLoading(true);
+    setError(null);
+    try {
+      const [pRes, aRes, tRes, gRes] = await Promise.all([
+        apiFetch<{ projects: Project[]; unrestricted: boolean }>('/api/projects'),
+        apiFetch<{ activities: Activity[] }>('/api/activities'),
+        apiFetch<{ targets: TargetItem[] }>('/api/targets'),
+        apiFetch<{
+          districts: District[];
+          talukas: Taluka[];
+          villages: Village[];
+          unrestricted: boolean;
+        }>('/api/geography'),
+      ]);
+      setProjects(pRes.projects);
+      setActivities(aRes.activities);
+      setTargets(tRes.targets);
+      setDistricts(gRes.districts);
+      setTalukas(gRes.talukas);
+      setVillages(gRes.villages);
+      setUnrestricted(pRes.unrestricted && gRes.unrestricted);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load projects & areas');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadAll();
+  }, []);
+
+  async function handleCreateProject(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      await apiFetch('/api/projects', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...projForm,
+          totalBudget: Number(projForm.totalBudget || 0),
+        }),
+      });
+      setProjForm({
+        code: '',
+        name: '',
+        sector: 'WASH',
+        donorName: '',
+        totalBudget: '',
+        startDate: '2026-01-01',
+        endDate: '2026-12-31',
+      });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create project');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleCreateActivity(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      await apiFetch('/api/activities', {
+        method: 'POST',
+        body: JSON.stringify(actForm),
+      });
+      setActForm({
+        projectId: '',
+        code: '',
+        name: '',
+        unit: 'Households',
+        category: 'OUTPUT',
+      });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create activity');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleCreateTarget(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      await apiFetch('/api/targets', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...tgtForm,
+          activityId: tgtForm.activityId || null,
+          villageId: tgtForm.villageId || null,
+          targetQuantity: Number(tgtForm.targetQuantity || 0),
+          targetBeneficiaries: Number(tgtForm.targetBeneficiaries || 0),
+        }),
+      });
+      setTgtForm({
+        projectId: '',
+        activityId: '',
+        villageId: '',
+        level: 'OUTPUT',
+        title: '',
+        unit: 'Beneficiaries',
+        targetQuantity: '',
+        targetBeneficiaries: '',
+        periodStart: '2026-01-01',
+        periodEnd: '2026-12-31',
+      });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create target');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleCreateGeo(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      await apiFetch('/api/geography', {
+        method: 'POST',
+        body: JSON.stringify({
+          level: geoLevel,
+          ...geoForm,
+        }),
+      });
+      setGeoForm({ ...geoForm, name: '', population: '', totalHouseholds: '' });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save location');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="rounded-2xl bg-emerald-950 px-6 py-5 text-white shadow-sm">
+        <h1 className="text-2xl font-bold text-white">Projects, Targets &amp; Operational Villages</h1>
+        <p className="text-sm text-emerald-200/90 mt-0.5">
+          {unrestricted
+            ? 'Full organization visibility across all projects, activities, targets, and villages.'
+            : 'Area isolation active: you only see projects and villages explicitly assigned to you.'}
+        </p>
+      </div>
+
+      {!unrestricted && (
+        <div className="flex items-start gap-2.5 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 shadow-xs">
+          <Lock className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" />
+          <div>
+            <span className="font-semibold">Area Isolation Enforced:</span> Showing{' '}
+            <span className="font-semibold tabular-nums">{projects.length}</span> assigned project(s) and{' '}
+            <span className="font-semibold tabular-nums">{villages.length}</span> assigned village(s).
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+          {error}
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-2 border-b border-emerald-200/70 pb-2.5">
+        {[
+          { id: 'projects' as const, label: `Projects & Activities (${projects.length})` },
+          { id: 'targets' as const, label: `Indicators & Targets (${targets.length})` },
+          { id: 'geography' as const, label: `Assigned Villages (${villages.length})` },
+        ].map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setTab(t.id)}
+            className={`rounded-xl px-4 py-2 text-sm font-semibold transition-colors whitespace-nowrap ${
+              tab === t.id
+                ? 'bg-emerald-700 text-white shadow-xs'
+                : 'text-emerald-900/75 hover:bg-emerald-100/70 hover:text-emerald-950'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {loading ? (
+        <div className="text-sm text-slate-500">Loading workspace projects...</div>
+      ) : tab === 'projects' ? (
+        <div className="space-y-6">
+          {canEdit && (
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <form
+                onSubmit={handleCreateProject}
+                className="rounded-2xl border border-emerald-100 bg-white p-5 shadow-sm space-y-3"
+              >
+                <div className="flex items-center gap-2 text-sm font-bold text-emerald-950">
+                  <FolderPlus className="h-4 w-4 text-emerald-700" />
+                  Create New Project
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <input
+                    required
+                    placeholder="Code (e.g. EDU-2026)"
+                    value={projForm.code}
+                    onChange={(e) => setProjForm({ ...projForm, code: e.target.value })}
+                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <input
+                    required
+                    placeholder="Project Name *"
+                    value={projForm.name}
+                    onChange={(e) => setProjForm({ ...projForm, name: e.target.value })}
+                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <input
+                    placeholder="Sector (WASH, Health...)"
+                    value={projForm.sector}
+                    onChange={(e) => setProjForm({ ...projForm, sector: e.target.value })}
+                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <input
+                    placeholder="Donor Name"
+                    value={projForm.donorName}
+                    onChange={(e) => setProjForm({ ...projForm, donorName: e.target.value })}
+                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <input
+                    type="number"
+                    placeholder="Budget (INR)"
+                    value={projForm.totalBudget}
+                    onChange={(e) => setProjForm({ ...projForm, totalBudget: e.target.value })}
+                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors"
+                  >
+                    {saving && <Loader2 className="h-4 w-4 animate-spin" />}
+                    Add Project
+                  </button>
+                </div>
+              </form>
+
+              <form
+                onSubmit={handleCreateActivity}
+                className="rounded-2xl border border-emerald-100 bg-white p-5 shadow-sm space-y-3"
+              >
+                <div className="flex items-center gap-2 text-sm font-bold text-emerald-950">
+                  <Plus className="h-4 w-4 text-emerald-700" />
+                  Add Project Activity
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <select
+                    required
+                    value={actForm.projectId}
+                    onChange={(e) => setActForm({ ...actForm, projectId: e.target.value })}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                  >
+                    <option value="">Select Project *</option>
+                    {projects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.code} — {p.name}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    required
+                    placeholder="Activity Name *"
+                    value={actForm.name}
+                    onChange={(e) => setActForm({ ...actForm, name: e.target.value })}
+                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <input
+                    placeholder="Unit (Sessions, Households)"
+                    value={actForm.unit}
+                    onChange={(e) => setActForm({ ...actForm, unit: e.target.value })}
+                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <select
+                    value={actForm.category}
+                    onChange={(e) =>
+                      setActForm({ ...actForm, category: e.target.value as IndicatorLevel })
+                    }
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                  >
+                    <option value="INPUT">INPUT</option>
+                    <option value="ACTIVITY">ACTIVITY</option>
+                    <option value="OUTPUT">OUTPUT</option>
+                    <option value="OUTCOME">OUTCOME</option>
+                    <option value="IMPACT">IMPACT</option>
+                  </select>
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-900 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-950 disabled:opacity-60 transition-colors"
+                  >
+                    Save Activity
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          <div className="overflow-x-auto rounded-2xl border border-emerald-100 bg-white shadow-sm">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-emerald-100 bg-emerald-50/70 text-xs uppercase text-emerald-900">
+                <tr>
+                  <th className="px-4 py-3 font-semibold">Code</th>
+                  <th className="px-4 py-3 font-semibold">Project Name</th>
+                  <th className="px-4 py-3 font-semibold">Sector &amp; Donor</th>
+                  <th className="px-4 py-3 font-semibold">Period</th>
+                  <th className="px-4 py-3 font-semibold text-right">Budget (INR)</th>
+                  <th className="px-4 py-3 font-semibold">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {projects.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                      No projects assigned to your account.
+                    </td>
+                  </tr>
+                ) : (
+                  projects.map((p) => (
+                    <tr key={p.id}>
+                      <td className="px-4 py-3 font-mono text-xs font-semibold text-teal-800">
+                        {p.code}
+                      </td>
+                      <td className="px-4 py-3 font-medium text-slate-900">{p.name}</td>
+                      <td className="px-4 py-3 text-xs text-slate-600">
+                        {[p.sector, p.donorName].filter(Boolean).join(' · ') || '—'}
+                      </td>
+                      <td className="px-4 py-3 text-xs tabular-nums text-slate-600">
+                        {p.startDate} → {p.endDate || 'Ongoing'}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums font-medium text-slate-800">
+                        {p.totalBudget.toLocaleString('en-IN')}
+                      </td>
+                      <td className="px-4 py-3 text-xs font-medium text-emerald-700">{p.status}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="overflow-x-auto rounded-2xl border border-emerald-100 bg-white shadow-sm">
+            <div className="border-b border-emerald-100 bg-emerald-50/70 px-4 py-2.5 text-xs font-bold uppercase text-emerald-900">
+              Configured Activities ({activities.length})
+            </div>
+            <table className="w-full text-left text-sm">
+              <tbody className="divide-y divide-emerald-50">
+                {activities.map((a) => (
+                  <tr key={a.id}>
+                    <td className="px-4 py-2.5 font-medium text-emerald-950">{a.name}</td>
+                    <td className="px-4 py-2.5 text-xs text-slate-600">{a.projectName}</td>
+                    <td className="px-4 py-2.5 text-xs text-slate-600">Unit: {a.unit}</td>
+                    <td className="px-4 py-2.5 text-xs font-semibold text-emerald-700">{a.category}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : tab === 'targets' ? (
+        <div className="space-y-6">
+          {canEdit && (
+            <form
+              onSubmit={handleCreateTarget}
+              className="rounded-2xl border border-emerald-100 bg-white p-5 shadow-sm space-y-3"
+            >
+              <div className="flex items-center gap-2 text-sm font-bold text-emerald-950">
+                <Target className="h-4 w-4 text-emerald-700" />
+                Set Project / Activity Target
+              </div>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+                <select
+                  required
+                  value={tgtForm.projectId}
+                  onChange={(e) => setTgtForm({ ...tgtForm, projectId: e.target.value })}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="">Select Project *</option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.code} — {p.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={tgtForm.activityId}
+                  onChange={(e) => setTgtForm({ ...tgtForm, activityId: e.target.value })}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="">All / Select Activity</option>
+                  {activities
+                    .filter((a) => !tgtForm.projectId || a.projectId === tgtForm.projectId)
+                    .map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name}
+                      </option>
+                    ))}
+                </select>
+                <select
+                  value={tgtForm.level}
+                  onChange={(e) =>
+                    setTgtForm({ ...tgtForm, level: e.target.value as IndicatorLevel })
+                  }
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="ACTIVITY">ACTIVITY</option>
+                  <option value="OUTPUT">OUTPUT</option>
+                  <option value="OUTCOME">OUTCOME</option>
+                  <option value="IMPACT">IMPACT</option>
+                </select>
+                <input
+                  required
+                  placeholder="Target Indicator Title *"
+                  value={tgtForm.title}
+                  onChange={(e) => setTgtForm({ ...tgtForm, title: e.target.value })}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+                <input
+                  required
+                  type="number"
+                  placeholder="Target Quantity *"
+                  value={tgtForm.targetQuantity}
+                  onChange={(e) => setTgtForm({ ...tgtForm, targetQuantity: e.target.value })}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+                <input
+                  required
+                  type="number"
+                  placeholder="Target Beneficiaries *"
+                  value={tgtForm.targetBeneficiaries}
+                  onChange={(e) => setTgtForm({ ...tgtForm, targetBeneficiaries: e.target.value })}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+                <input
+                  placeholder="Unit (Households, Women)"
+                  value={tgtForm.unit}
+                  onChange={(e) => setTgtForm({ ...tgtForm, unit: e.target.value })}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors"
+                >
+                  Save Target
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="overflow-x-auto rounded-2xl border border-emerald-100 bg-white shadow-sm">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-emerald-100 bg-emerald-50/70 text-xs uppercase text-emerald-900">
+                <tr>
+                  <th className="px-4 py-3 font-semibold">Indicator Target</th>
+                  <th className="px-4 py-3 font-semibold">Project / Activity</th>
+                  <th className="px-4 py-3 font-semibold">Level</th>
+                  <th className="px-4 py-3 font-semibold text-right">Target Qty</th>
+                  <th className="px-4 py-3 font-semibold text-right">Target Beneficiaries</th>
+                  <th className="px-4 py-3 font-semibold">Period</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-emerald-50">
+                {targets.map((t) => (
+                  <tr key={t.id}>
+                    <td className="px-4 py-3 font-medium text-emerald-950">{t.title}</td>
+                    <td className="px-4 py-3 text-xs text-slate-600">
+                      {t.projectName}
+                      {t.activityName ? ` · ${t.activityName}` : ''}
+                    </td>
+                    <td className="px-4 py-3 text-xs font-semibold text-emerald-700">{t.level}</td>
+                    <td className="px-4 py-3 text-right tabular-nums">
+                      {t.targetQuantity.toLocaleString('en-IN')} {t.unit}
+                    </td>
+                    <td className="px-4 py-3 text-right tabular-nums">
+                      {t.targetBeneficiaries.toLocaleString('en-IN')}
+                    </td>
+                    <td className="px-4 py-3 text-xs tabular-nums text-slate-500">
+                      {t.periodStart} → {t.periodEnd}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-6">
+          {canEdit && (
+            <form
+              onSubmit={handleCreateGeo}
+              className="rounded-2xl border border-emerald-100 bg-white p-5 shadow-sm space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-bold text-emerald-950">
+                  <MapPin className="h-4 w-4 text-emerald-700" />
+                  Add Geographic Location
+                </div>
+                <div className="flex gap-1">
+                  {(['DISTRICT', 'TALUKA', 'VILLAGE'] as const).map((lvl) => (
+                    <button
+                      key={lvl}
+                      type="button"
+                      onClick={() => setGeoLevel(lvl)}
+                      className={`rounded-lg px-2.5 py-1 text-xs font-semibold ${
+                        geoLevel === lvl
+                          ? 'bg-emerald-700 text-white'
+                          : 'border border-emerald-200 text-emerald-800 hover:bg-emerald-50'
+                      }`}
+                    >
+                      {lvl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+                {(geoLevel === 'TALUKA' || geoLevel === 'VILLAGE') && (
+                  <select
+                    required
+                    value={geoForm.districtId}
+                    onChange={(e) =>
+                      setGeoForm({ ...geoForm, districtId: e.target.value, talukaId: '' })
+                    }
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                  >
+                    <option value="">Select District *</option>
+                    {districts.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {geoLevel === 'VILLAGE' && (
+                  <select
+                    required
+                    value={geoForm.talukaId}
+                    onChange={(e) => setGeoForm({ ...geoForm, talukaId: e.target.value })}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                  >
+                    <option value="">Select Taluka *</option>
+                    {talukas
+                      .filter((t) => !geoForm.districtId || t.districtId === geoForm.districtId)
+                      .map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                  </select>
+                )}
+                <input
+                  required
+                  placeholder={`${geoLevel} Name *`}
+                  value={geoForm.name}
+                  onChange={(e) => setGeoForm({ ...geoForm, name: e.target.value })}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+                {geoLevel === 'VILLAGE' && (
+                  <>
+                    <input
+                      type="number"
+                      step="0.0001"
+                      placeholder="Latitude"
+                      value={geoForm.latitude}
+                      onChange={(e) => setGeoForm({ ...geoForm, latitude: e.target.value })}
+                      className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                    />
+                    <input
+                      type="number"
+                      step="0.0001"
+                      placeholder="Longitude"
+                      value={geoForm.longitude}
+                      onChange={(e) => setGeoForm({ ...geoForm, longitude: e.target.value })}
+                      className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                    />
+                  </>
+                )}
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors"
+                >
+                  Save {geoLevel}
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="overflow-x-auto rounded-2xl border border-emerald-100 bg-white shadow-sm">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-emerald-100 bg-emerald-50/70 text-xs uppercase text-emerald-900">
+                <tr>
+                  <th className="px-4 py-3 font-semibold">Village</th>
+                  <th className="px-4 py-3 font-semibold">Taluka</th>
+                  <th className="px-4 py-3 font-semibold">District</th>
+                  <th className="px-4 py-3 font-semibold text-right">Population</th>
+                  <th className="px-4 py-3 font-semibold text-right">Households</th>
+                  <th className="px-4 py-3 font-semibold text-right">Coordinates</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {villages.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                      No villages assigned to your account.
+                    </td>
+                  </tr>
+                ) : (
+                  villages.map((v) => (
+                    <tr key={v.id}>
+                      <td className="px-4 py-3 font-medium text-slate-900">{v.name}</td>
+                      <td className="px-4 py-3 text-slate-600">{v.talukaName}</td>
+                      <td className="px-4 py-3 text-slate-600">{v.districtName}</td>
+                      <td className="px-4 py-3 text-right tabular-nums text-slate-700">
+                        {v.population?.toLocaleString('en-IN') ?? '—'}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums text-slate-700">
+                        {v.totalHouseholds?.toLocaleString('en-IN') ?? '—'}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-xs text-slate-500">
+                        {v.latitude?.toFixed(3)}, {v.longitude?.toFixed(3)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,6 @@
+{
+  "name": "ImpactMIS — Multi-NGO MIS & ERP Platform",
+  "description": "Role-based, offline-first Multi-NGO Management Information System with custom form builder, village isolation, financial tracking, and AI-powered analytical reporting.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
