@@ -1,0 +1,1824 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import type { Router } from 'express';
+import { GoogleGenAI } from '@google/genai';
+import type { AuthedRequest } from './auth';
+import { assertStaffAreaAccess, db, getUserScopeFilter, uid } from './db';
+import {
+  buildCustomFormAutoAnalytics,
+  buildFieldActivityFormSchema,
+  computeGrantMetrics,
+  validateDailyActivityEntry,
+  type FundType,
+  type GeoLevel,
+} from '../src/utils/dynamicEngine';
+import { FINANCE_ROLES, LEADERSHIP_ROLES, type FormField, type SystemRole } from '../src/types/mis';
+
+const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
+
+function detectAttachmentExt(
+  buf: Buffer,
+  allowed: ('png' | 'jpg' | 'webp' | 'pdf')[]
+): 'png' | 'jpg' | 'webp' | 'pdf' | null {
+  if (buf.length < 12) return null;
+  if (
+    allowed.includes('png') &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  ) {
+    return 'png';
+  }
+  if (allowed.includes('jpg') && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'jpg';
+  }
+  if (
+    allowed.includes('webp') &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'webp';
+  }
+  if (allowed.includes('pdf') && buf.subarray(0, 4).toString('ascii') === '%PDF') {
+    return 'pdf';
+  }
+  return null;
+}
+
+function saveValidatedAttachment(
+  rawData: string,
+  prefix: string,
+  allowed: ('png' | 'jpg' | 'webp' | 'pdf')[]
+): string {
+  const cleaned = rawData.includes(',') ? rawData.split(',')[1] : rawData;
+  const buf = Buffer.from(cleaned.trim(), 'base64');
+  if (buf.length === 0 || buf.length > MAX_UPLOAD_BYTES) {
+    throw new Error('Attachment must be non-empty and under 2 MB.');
+  }
+  const ext = detectAttachmentExt(buf, allowed);
+  if (!ext) {
+    throw new Error(`Unsupported file format. Allowed: ${allowed.join(', ').toUpperCase()}.`);
+  }
+  const fileName = `${prefix}_${crypto.randomUUID().slice(0, 12)}.${ext}`;
+  const targetPath = path.resolve(UPLOADS_DIR, fileName);
+  if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
+    throw new Error('Invalid upload path.');
+  }
+  fs.writeFileSync(targetPath, buf);
+  return `/api/uploads/${fileName}`;
+}
+
+function computeNextRunIso(frequency: 'DAILY' | 'WEEKLY' | 'MONTHLY'): string {
+  const d = new Date();
+  if (frequency === 'DAILY') d.setUTCDate(d.getUTCDate() + 1);
+  else if (frequency === 'WEEKLY') d.setUTCDate(d.getUTCDate() + 7);
+  else d.setUTCMonth(d.getUTCMonth() + 1);
+  d.setUTCHours(8, 0, 0, 0);
+  return d.toISOString();
+}
+
+export function registerDynamicModuleRoutes(
+  apiRouter: Router,
+  middlewares: {
+    requireAuth: (req: AuthedRequest, res: any, next: any) => void;
+    requireRole: (roles: SystemRole[]) => (req: AuthedRequest, res: any, next: any) => void;
+    requireFinanceAccess: (req: AuthedRequest, res: any, next: any) => void;
+  }
+) {
+  const { requireAuth, requireRole, requireFinanceAccess } = middlewares;
+
+  // =========================================================================
+  // MODULE 1: AUTO-GENERATED DEFAULT FIELD ACTIVITY FORM + DAILY ENTRIES
+  // =========================================================================
+
+  apiRouter.get('/default-forms/field-activity', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId;
+    if (!orgId) {
+      res.status(400).json({ error: 'Organization context required' });
+      return;
+    }
+
+    const scope = getUserScopeFilter(user);
+
+    const rawProjects = db
+      .prepare(`SELECT * FROM projects WHERE organization_id = ? ORDER BY name`)
+      .all(orgId) as Record<string, unknown>[];
+    const projects = rawProjects
+      .filter((p) => scope.unrestricted || scope.projectIds.includes(String(p.id)))
+      .map((p) => ({
+        id: String(p.id),
+        organizationId: String(p.organization_id),
+        code: String(p.code),
+        name: String(p.name),
+        description: p.description ? String(p.description) : null,
+        sector: p.sector ? String(p.sector) : null,
+        donorName: p.donor_name ? String(p.donor_name) : null,
+        startDate: String(p.start_date),
+        endDate: p.end_date ? String(p.end_date) : null,
+        totalBudget: Number(p.total_budget ?? 0),
+        currency: String(p.currency ?? 'INR'),
+        status: String(p.status) as any,
+        managerId: p.manager_id ? String(p.manager_id) : null,
+      }));
+    const allowedProjectSet = new Set(projects.map((p) => p.id));
+
+    const rawActivities = db
+      .prepare(`SELECT * FROM activities WHERE organization_id = ? ORDER BY name`)
+      .all(orgId) as Record<string, unknown>[];
+    const activities = rawActivities
+      .filter((a) => scope.unrestricted || allowedProjectSet.has(String(a.project_id)))
+      .map((a) => ({
+        id: String(a.id),
+        organizationId: String(a.organization_id),
+        projectId: String(a.project_id),
+        code: a.code ? String(a.code) : null,
+        name: String(a.name),
+        unit: String(a.unit ?? 'Count'),
+        category: String(a.category ?? 'OUTPUT') as any,
+      }));
+
+    const rawVillages = db
+      .prepare(
+        `SELECT v.*, t.name AS taluka_name, d.name AS district_name
+         FROM villages v
+         JOIN talukas t ON t.id = v.taluka_id
+         JOIN districts d ON d.id = v.district_id
+         WHERE v.organization_id = ?
+         ORDER BY d.name, t.name, v.name`
+      )
+      .all(orgId) as Record<string, unknown>[];
+
+    const villages = rawVillages
+      .filter((v) => scope.unrestricted || scope.villageIds.includes(String(v.id)))
+      .map((v) => ({
+        id: String(v.id),
+        organizationId: String(v.organization_id),
+        districtId: String(v.district_id),
+        talukaId: String(v.taluka_id),
+        districtName: String(v.district_name),
+        talukaName: String(v.taluka_name),
+        name: String(v.name),
+        latitude: v.latitude !== null ? Number(v.latitude) : null,
+        longitude: v.longitude !== null ? Number(v.longitude) : null,
+        population: v.population !== null ? Number(v.population) : null,
+        totalHouseholds: v.total_households !== null ? Number(v.total_households) : null,
+      }));
+
+    const allowedVillageSet = new Set(villages.map((v) => v.id));
+    const allowedTalukaSet = new Set(villages.map((v) => v.talukaId));
+    const allowedDistrictSet = new Set(villages.map((v) => v.districtId));
+
+    const talukas = (
+      db
+        .prepare(`SELECT * FROM talukas WHERE organization_id = ? ORDER BY name`)
+        .all(orgId) as Record<string, unknown>[]
+    )
+      .filter((t) => scope.unrestricted || allowedTalukaSet.has(String(t.id)))
+      .map((t) => ({
+        id: String(t.id),
+        organizationId: String(t.organization_id),
+        districtId: String(t.district_id),
+        name: String(t.name),
+      }));
+
+    const districts = (
+      db
+        .prepare(`SELECT * FROM districts WHERE organization_id = ? ORDER BY name`)
+        .all(orgId) as Record<string, unknown>[]
+    )
+      .filter((d) => scope.unrestricted || allowedDistrictSet.has(String(d.id)))
+      .map((d) => ({
+        id: String(d.id),
+        organizationId: String(d.organization_id),
+        name: String(d.name),
+        state: d.state ? String(d.state) : null,
+      }));
+
+    const cumulativeRows = db
+      .prepare(
+        `SELECT target_id,
+                COALESCE(SUM(achieved_qty), 0) AS achieved_sum,
+                COALESCE(SUM(beneficiaries_count), 0) AS ben_sum
+         FROM daily_activity_entries
+         WHERE organization_id = ? AND status != 'REJECTED'
+         GROUP BY target_id`
+      )
+      .all(orgId) as { target_id: string; achieved_sum: number; ben_sum: number }[];
+    const cumMap = new Map(
+      cumulativeRows.map((r) => [
+        r.target_id,
+        { achieved: Number(r.achieved_sum), ben: Number(r.ben_sum) },
+      ])
+    );
+
+    const rawTargets = db
+      .prepare(
+        `SELECT t.*, p.name AS project_name, a.name AS activity_name, v.name AS village_name
+         FROM targets t
+         JOIN projects p ON p.id = t.project_id
+         LEFT JOIN activities a ON a.id = t.activity_id
+         LEFT JOIN villages v ON v.id = t.village_id
+         WHERE t.organization_id = ?
+         ORDER BY t.period_start DESC, t.title ASC`
+      )
+      .all(orgId) as Record<string, unknown>[];
+
+    const targets = rawTargets
+      .filter((t) => {
+        if (scope.unrestricted) return true;
+        if (!allowedProjectSet.has(String(t.project_id))) return false;
+        if (t.village_id && !allowedVillageSet.has(String(t.village_id))) return false;
+        return true;
+      })
+      .map((t) => {
+        const cum = cumMap.get(String(t.id)) ?? { achieved: 0, ben: 0 };
+        return {
+          id: String(t.id),
+          organizationId: String(t.organization_id),
+          projectId: String(t.project_id),
+          projectName: String(t.project_name),
+          activityId: t.activity_id ? String(t.activity_id) : null,
+          activityName: t.activity_name ? String(t.activity_name) : null,
+          villageId: t.village_id ? String(t.village_id) : null,
+          villageName: t.village_name ? String(t.village_name) : null,
+          geoLevel: (t.geo_level ? String(t.geo_level) : 'VILLAGE') as GeoLevel,
+          level: String(t.level) as any,
+          title: String(t.title),
+          unit: String(t.unit),
+          targetQuantity: Number(t.target_quantity ?? 0),
+          targetBeneficiaries: Number(t.target_beneficiaries ?? 0),
+          periodStart: String(t.period_start),
+          periodEnd: String(t.period_end),
+          cumulativeAchieved: cum.achieved,
+          cumulativeBeneficiaries: cum.ben,
+        };
+      });
+
+    const existingKeys = (
+      db
+        .prepare(
+          `SELECT target_id, village_id, activity_date
+           FROM daily_activity_entries
+           WHERE organization_id = ? AND status != 'REJECTED'`
+        )
+        .all(orgId) as { target_id: string; village_id: string | null; activity_date: string }[]
+    ).map((r) => ({
+      targetId: r.target_id,
+      villageId: r.village_id,
+      activityDate: r.activity_date,
+    }));
+
+    const schema = buildFieldActivityFormSchema({
+      targets,
+      projects,
+      activities,
+      districts,
+      talukas,
+      villages,
+    });
+
+    res.json({
+      schema,
+      existingKeys,
+      unrestricted: scope.unrestricted,
+    });
+  });
+
+  apiRouter.get('/daily-activities', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId;
+    if (!orgId) {
+      res.json({ entries: [] });
+      return;
+    }
+
+    const scope = getUserScopeFilter(user);
+    const projectId = String(req.query.projectId ?? 'ALL');
+    const targetId = String(req.query.targetId ?? 'ALL');
+    const villageId = String(req.query.villageId ?? 'ALL');
+    const startDate = String(req.query.startDate ?? '');
+    const endDate = String(req.query.endDate ?? '');
+
+    const rows = db
+      .prepare(
+        `SELECT e.*,
+                t.title AS target_title, t.unit AS target_unit,
+                p.code AS project_code, p.name AS project_name,
+                a.name AS activity_name,
+                d.name AS district_name, tk.name AS taluka_name, v.name AS village_name,
+                u.full_name AS submitted_by_name
+         FROM daily_activity_entries e
+         JOIN targets t ON t.id = e.target_id
+         JOIN projects p ON p.id = e.project_id
+         LEFT JOIN activities a ON a.id = e.activity_id
+         LEFT JOIN districts d ON d.id = e.district_id
+         LEFT JOIN talukas tk ON tk.id = e.taluka_id
+         LEFT JOIN villages v ON v.id = e.village_id
+         JOIN users u ON u.id = e.submitted_by_id
+         WHERE e.organization_id = ?
+         ORDER BY e.activity_date DESC, e.created_at DESC`
+      )
+      .all(orgId) as Record<string, unknown>[];
+
+    const filtered = rows
+      .filter((r) => {
+        if (!scope.unrestricted) {
+          if (!scope.projectIds.includes(String(r.project_id))) return false;
+          if (r.village_id && !scope.villageIds.includes(String(r.village_id))) return false;
+        }
+        if (projectId !== 'ALL' && String(r.project_id) !== projectId) return false;
+        if (targetId !== 'ALL' && String(r.target_id) !== targetId) return false;
+        if (villageId !== 'ALL' && String(r.village_id ?? '') !== villageId) return false;
+        if (startDate && String(r.activity_date) < startDate) return false;
+        if (endDate && String(r.activity_date) > endDate) return false;
+        return true;
+      })
+      .map((r) => ({
+        id: String(r.id),
+        clientEntryId: r.client_entry_id ? String(r.client_entry_id) : null,
+        organizationId: String(r.organization_id),
+        entryMode: String(r.entry_mode) as 'DAILY' | 'ACTIVITY',
+        targetId: String(r.target_id),
+        targetTitle: String(r.target_title),
+        targetUnit: String(r.target_unit ?? 'Units'),
+        projectId: String(r.project_id),
+        projectName: `${r.project_code} — ${r.project_name}`,
+        activityId: r.activity_id ? String(r.activity_id) : null,
+        activityName: r.activity_name ? String(r.activity_name) : null,
+        geoLevel: String(r.geo_level ?? 'VILLAGE') as GeoLevel,
+        districtId: r.district_id ? String(r.district_id) : null,
+        districtName: r.district_name ? String(r.district_name) : null,
+        talukaId: r.taluka_id ? String(r.taluka_id) : null,
+        talukaName: r.taluka_name ? String(r.taluka_name) : null,
+        villageId: r.village_id ? String(r.village_id) : null,
+        villageName: r.village_name ? String(r.village_name) : null,
+        activityDate: String(r.activity_date),
+        targetQty: Number(r.target_qty ?? 0),
+        achievedQty: Number(r.achieved_qty ?? 0),
+        targetBeneficiaries: Number(r.target_beneficiaries ?? 0),
+        beneficiariesCount: Number(r.beneficiaries_count ?? 0),
+        exceededTargetWarning: Boolean(r.exceeded_target_warning),
+        remarks: r.remarks ? String(r.remarks) : null,
+        gpsLat: r.gps_lat !== null ? Number(r.gps_lat) : null,
+        gpsLng: r.gps_lng !== null ? Number(r.gps_lng) : null,
+        photoUrl: r.photo_url ? String(r.photo_url) : null,
+        submittedById: String(r.submitted_by_id),
+        submittedByName: String(r.submitted_by_name),
+        status: String(r.status) as 'SUBMITTED' | 'APPROVED' | 'REJECTED',
+        createdAt: String(r.created_at),
+      }));
+
+    res.json({ entries: filtered });
+  });
+
+  function insertDailyActivityForUser(
+    user: NonNullable<AuthedRequest['authUser']>,
+    body: Record<string, unknown>,
+    opts?: { skipDuplicateReject?: boolean }
+  ): {
+    status: number;
+    id?: string;
+    skipped?: boolean;
+    warnings?: string[];
+    error?: string;
+    isDuplicate?: boolean;
+  } {
+    const orgId = user.organizationId!;
+    const clientEntryId = body.clientEntryId ? String(body.clientEntryId).trim() : null;
+    if (clientEntryId) {
+      const dupClient = db
+        .prepare(`SELECT id FROM daily_activity_entries WHERE organization_id = ? AND client_entry_id = ?`)
+        .get(orgId, clientEntryId) as { id: string } | undefined;
+      if (dupClient) return { status: 200, id: dupClient.id, skipped: true };
+    }
+
+    const entryMode = body.entryMode === 'ACTIVITY' ? 'ACTIVITY' : 'DAILY';
+    const targetId = String(body.targetId ?? '').trim();
+    const activityDate = String(body.activityDate ?? '').trim();
+    const achievedQty = Number(body.achievedQty ?? 0);
+    const beneficiariesCount = Number(body.beneficiariesCount ?? 0);
+    const geoLevel = ['VILLAGE', 'TALUKA', 'DISTRICT', 'STATE'].includes(String(body.geoLevel ?? ''))
+      ? String(body.geoLevel)
+      : 'VILLAGE';
+    const villageId = body.villageId ? String(body.villageId).trim() : null;
+    const talukaId = body.talukaId ? String(body.talukaId).trim() : null;
+    const districtId = body.districtId ? String(body.districtId).trim() : null;
+    const remarks = body.remarks ? String(body.remarks).trim().slice(0, 1200) : null;
+    const allowDuplicate = Boolean(body.allowDuplicate);
+
+    const targetRow = db
+      .prepare(`SELECT * FROM targets WHERE id = ? AND organization_id = ?`)
+      .get(targetId, orgId) as Record<string, unknown> | undefined;
+
+    if (!targetRow) {
+      return { status: 404, error: 'Selected indicator / target not found in your organization.' };
+    }
+
+    const projectId = String(body.projectId || targetRow.project_id);
+    if (!assertStaffAreaAccess(user, projectId, villageId)) {
+      return {
+        status: 403,
+        error: 'Forbidden: You can only submit data for your assigned projects and villages.',
+      };
+    }
+
+    const activityId = body.activityId
+      ? String(body.activityId)
+      : targetRow.activity_id
+        ? String(targetRow.activity_id)
+        : null;
+
+    // Resolve district/taluka from village if village provided
+    let resolvedDistrictId = districtId;
+    let resolvedTalukaId = talukaId;
+    if (villageId) {
+      const vRow = db
+        .prepare(`SELECT district_id, taluka_id FROM villages WHERE id = ? AND organization_id = ?`)
+        .get(villageId, orgId) as { district_id: string; taluka_id: string } | undefined;
+      if (!vRow) return { status: 400, error: 'Invalid village selected.' };
+      resolvedDistrictId = vRow.district_id;
+      resolvedTalukaId = vRow.taluka_id;
+    }
+
+    const prior = db
+      .prepare(
+        `SELECT COALESCE(SUM(achieved_qty), 0) AS qty, COALESCE(SUM(beneficiaries_count), 0) AS ben
+         FROM daily_activity_entries
+         WHERE organization_id = ? AND target_id = ? AND status != 'REJECTED'`
+      )
+      .get(orgId, targetId) as { qty: number; ben: number };
+
+    const existingDup = db
+      .prepare(
+        `SELECT id FROM daily_activity_entries
+         WHERE organization_id = ? AND target_id = ? AND COALESCE(village_id, '') = COALESCE(?, '') AND activity_date = ? AND status != 'REJECTED'`
+      )
+      .get(orgId, targetId, villageId ?? '', activityDate) as { id: string } | undefined;
+
+    const validation = validateDailyActivityEntry({
+      targetId,
+      villageId,
+      activityDate,
+      achievedQty,
+      beneficiariesCount,
+      targetQuantity: Number(targetRow.target_quantity ?? 0),
+      targetBeneficiaries: Number(targetRow.target_beneficiaries ?? 0),
+      priorAchievedQty: Number(prior.qty ?? 0),
+      priorBeneficiaries: Number(prior.ben ?? 0),
+      existingKeys: existingDup ? [{ targetId, villageId, activityDate }] : [],
+    });
+
+    if (!validation.valid) {
+      return { status: 400, error: validation.errors.join(' ') };
+    }
+
+    if (validation.isDuplicate && !allowDuplicate && !opts?.skipDuplicateReject) {
+      return {
+        status: 409,
+        isDuplicate: true,
+        error:
+          'Duplicate entry detected for the same Indicator, Village, and Date. Review existing records or confirm if you want to submit an additional entry.',
+      };
+    }
+
+    let photoUrl: string | null = null;
+    if (body.photoBase64 && typeof body.photoBase64 === 'string') {
+      try {
+        photoUrl = saveValidatedAttachment(body.photoBase64, 'field_photo', ['png', 'jpg', 'webp']);
+      } catch (err) {
+        return {
+          status: 400,
+          error: err instanceof Error ? err.message : 'Invalid field photo attachment',
+        };
+      }
+    }
+
+    const id = uid('dae');
+    const now = new Date().toISOString();
+    const gpsLat = body.gpsLat !== null && body.gpsLat !== undefined && body.gpsLat !== '' ? Number(body.gpsLat) : null;
+    const gpsLng = body.gpsLng !== null && body.gpsLng !== undefined && body.gpsLng !== '' ? Number(body.gpsLng) : null;
+
+    db.prepare(
+      `INSERT INTO daily_activity_entries (
+         id, client_entry_id, organization_id, entry_mode, target_id, project_id, activity_id,
+         geo_level, district_id, taluka_id, village_id, activity_date,
+         target_qty, achieved_qty, target_beneficiaries, beneficiaries_count,
+         exceeded_target_warning, remarks, gps_lat, gps_lng, photo_url,
+         submitted_by_id, status, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUBMITTED', ?)`
+    ).run(
+      id,
+      clientEntryId,
+      orgId,
+      entryMode,
+      targetId,
+      projectId,
+      activityId,
+      geoLevel,
+      resolvedDistrictId,
+      resolvedTalukaId,
+      villageId,
+      activityDate,
+      Number(targetRow.target_quantity ?? 0),
+      achievedQty,
+      Number(targetRow.target_beneficiaries ?? 0),
+      Math.round(beneficiariesCount),
+      validation.exceedsTargetQty || validation.exceedsTargetBeneficiaries ? 1 : 0,
+      remarks,
+      Number.isFinite(gpsLat) ? gpsLat : null,
+      Number.isFinite(gpsLng) ? gpsLng : null,
+      photoUrl,
+      user.id,
+      now
+    );
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'DAILY_ACTIVITY_SUBMITTED', 'DailyActivityEntry', ?, ?, ?)`
+    ).run(
+      uid('aud'),
+      orgId,
+      user.id,
+      id,
+      JSON.stringify({
+        entryMode,
+        targetId,
+        villageId,
+        activityDate,
+        achievedQty,
+        beneficiariesCount,
+        exceededTargetWarning: validation.exceedsTargetQty,
+      }),
+      now
+    );
+
+    return {
+      status: 201,
+      id,
+      warnings: validation.warnings,
+    };
+  }
+
+  apiRouter.post('/daily-activities', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (!user.organizationId) {
+      res.status(400).json({ error: 'Organization context required' });
+      return;
+    }
+    const result = insertDailyActivityForUser(user, (req.body ?? {}) as Record<string, unknown>);
+    if (result.error) {
+      res.status(result.status).json({ error: result.error, isDuplicate: result.isDuplicate });
+      return;
+    }
+    res.status(result.status).json({ id: result.id, warnings: result.warnings ?? [] });
+  });
+
+  apiRouter.post('/daily-activities/sync', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (!user.organizationId) {
+      res.status(400).json({ error: 'Organization context required' });
+      return;
+    }
+    const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+    const syncedIds: string[] = [];
+    const skippedIds: string[] = [];
+    const errors: { clientEntryId: string; message: string }[] = [];
+
+    for (const raw of entries) {
+      const clientEntryId = String(raw?.clientEntryId ?? '');
+      const result = insertDailyActivityForUser(user, raw as Record<string, unknown>, {
+        skipDuplicateReject: true,
+      });
+      if (result.error) {
+        errors.push({ clientEntryId, message: result.error });
+      } else if (result.skipped) {
+        skippedIds.push(clientEntryId);
+      } else {
+        syncedIds.push(clientEntryId);
+      }
+    }
+
+    res.json({ syncedIds, skippedIds, errors });
+  });
+
+  // =========================================================================
+  // MODULE 2: GRANTS MASTER CONFIG + AUTO-DEFAULT EXPENDITURE ENTRY FORM
+  // =========================================================================
+
+  function loadEnrichedGrants(orgId: string) {
+    const rows = db
+      .prepare(
+        `SELECT g.*,
+                p.code AS project_code, p.name AS project_name,
+                d.name AS district_name, v.name AS village_name,
+                COALESCE((
+                  SELECT SUM(f.amount)
+                  FROM financial_transactions f
+                  WHERE f.organization_id = g.organization_id
+                    AND f.grant_id = g.id
+                    AND f.type = 'EXPENDITURE'
+                    AND f.status != 'REJECTED'
+                ), 0) AS utilized_amount
+         FROM grants g
+         JOIN projects p ON p.id = g.project_id
+         LEFT JOIN districts d ON d.id = g.district_id
+         LEFT JOIN villages v ON v.id = g.village_id
+         WHERE g.organization_id = ?
+         ORDER BY g.created_at DESC`
+      )
+      .all(orgId) as Record<string, unknown>[];
+
+    const grantInputs = rows.map((r) => ({
+      id: String(r.id),
+      organizationId: String(r.organization_id),
+      name: String(r.name),
+      donorName: String(r.donor_name),
+      budgetHead: String(r.budget_head),
+      fundType: (String(r.fund_type) === 'UNRESTRICTED' ? 'UNRESTRICTED' : 'RESTRICTED') as FundType,
+      sanctionedAmount: Number(r.sanctioned_amount ?? 0),
+      utilizedAmount: Number(r.utilized_amount ?? 0),
+      periodStart: String(r.period_start),
+      periodEnd: String(r.period_end),
+      projectId: String(r.project_id),
+      projectName: `${r.project_code} — ${r.project_name}`,
+      districtId: r.district_id ? String(r.district_id) : null,
+      districtName: r.district_name ? String(r.district_name) : null,
+      villageId: r.village_id ? String(r.village_id) : null,
+      villageName: r.village_name ? String(r.village_name) : null,
+      status: (String(r.status) === 'CLOSED' ? 'CLOSED' : 'ACTIVE') as 'ACTIVE' | 'CLOSED',
+      createdAt: String(r.created_at),
+    }));
+
+    const summary = computeGrantMetrics(grantInputs);
+    const enriched = grantInputs.map((g, idx) => ({
+      ...g,
+      balanceAmount: summary.perGrant[idx].balanceAmount,
+      burnRatePct: summary.perGrant[idx].burnRatePct,
+    }));
+
+    return { grants: enriched, summary };
+  }
+
+  apiRouter.get('/grants', requireFinanceAccess, (req: AuthedRequest, res) => {
+    const orgId = req.authUser!.organizationId!;
+    res.json(loadEnrichedGrants(orgId));
+  });
+
+  apiRouter.post('/grants', requireFinanceAccess, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId!;
+    const b = req.body ?? {};
+
+    const name = String(b.name ?? '').trim();
+    const donorName = String(b.donorName ?? '').trim();
+    const budgetHead = String(b.budgetHead ?? '').trim();
+    const fundType = b.fundType === 'UNRESTRICTED' ? 'UNRESTRICTED' : 'RESTRICTED';
+    const sanctionedAmount = Number(b.sanctionedAmount ?? 0);
+    const periodStart = String(b.periodStart ?? '').trim();
+    const periodEnd = String(b.periodEnd ?? '').trim();
+    const projectId = String(b.projectId ?? '').trim();
+    const districtId = b.districtId ? String(b.districtId).trim() : null;
+    const villageId = b.villageId ? String(b.villageId).trim() : null;
+
+    if (!name || !donorName || !budgetHead || !(sanctionedAmount > 0) || !projectId) {
+      res.status(400).json({
+        error: 'Grant name, donor, budget head, project, and positive sanctioned amount are required.',
+      });
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(periodStart) || !/^\d{4}-\d{2}-\d{2}$/.test(periodEnd) || periodEnd < periodStart) {
+      res.status(400).json({ error: 'Valid Period Start and Period End dates (End >= Start) are required.' });
+      return;
+    }
+    if (!db.prepare(`SELECT id FROM projects WHERE id = ? AND organization_id = ?`).get(projectId, orgId)) {
+      res.status(404).json({ error: 'Selected project not found.' });
+      return;
+    }
+
+    const id = uid('grt');
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO grants (id, organization_id, name, donor_name, budget_head, fund_type, sanctioned_amount, period_start, period_end, project_id, district_id, village_id, status, created_by_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`
+    ).run(
+      id,
+      orgId,
+      name,
+      donorName,
+      budgetHead,
+      fundType,
+      sanctionedAmount,
+      periodStart,
+      periodEnd,
+      projectId,
+      districtId,
+      villageId,
+      user.id,
+      now
+    );
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'GRANT_CREATED', 'Grant', ?, ?, ?)`
+    ).run(uid('aud'), orgId, user.id, id, JSON.stringify({ name, donorName, sanctionedAmount, fundType }), now);
+
+    res.status(201).json({ id });
+  });
+
+  apiRouter.patch('/grants/:id', requireFinanceAccess, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId!;
+    const { id } = req.params;
+    const existing = db
+      .prepare(`SELECT * FROM grants WHERE id = ? AND organization_id = ?`)
+      .get(id, orgId) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Grant not found' });
+      return;
+    }
+
+    const b = req.body ?? {};
+    const name = String(b.name ?? existing.name).trim();
+    const donorName = String(b.donorName ?? existing.donor_name).trim();
+    const budgetHead = String(b.budgetHead ?? existing.budget_head).trim();
+    const fundType = b.fundType === 'UNRESTRICTED' ? 'UNRESTRICTED' : 'RESTRICTED';
+    const sanctionedAmount = Number(b.sanctionedAmount ?? existing.sanctioned_amount);
+    const periodStart = String(b.periodStart ?? existing.period_start);
+    const periodEnd = String(b.periodEnd ?? existing.period_end);
+    const projectId = String(b.projectId ?? existing.project_id);
+    const districtId: string | null =
+      b.districtId !== undefined
+        ? b.districtId
+          ? String(b.districtId)
+          : null
+        : existing.district_id
+          ? String(existing.district_id)
+          : null;
+    const villageId: string | null =
+      b.villageId !== undefined
+        ? b.villageId
+          ? String(b.villageId)
+          : null
+        : existing.village_id
+          ? String(existing.village_id)
+          : null;
+    const status = b.status === 'CLOSED' ? 'CLOSED' : 'ACTIVE';
+
+    if (!name || !donorName || !budgetHead || !(sanctionedAmount > 0) || periodEnd < periodStart) {
+      res.status(400).json({ error: 'Invalid grant fields or date period.' });
+      return;
+    }
+
+    db.prepare(
+      `UPDATE grants
+       SET name = ?, donor_name = ?, budget_head = ?, fund_type = ?, sanctioned_amount = ?,
+           period_start = ?, period_end = ?, project_id = ?, district_id = ?, village_id = ?, status = ?
+       WHERE id = ? AND organization_id = ?`
+    ).run(
+      name,
+      donorName,
+      budgetHead,
+      fundType,
+      sanctionedAmount,
+      periodStart,
+      periodEnd,
+      projectId,
+      districtId,
+      villageId,
+      status,
+      id,
+      orgId
+    );
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'GRANT_UPDATED', 'Grant', ?, ?, ?)`
+    ).run(uid('aud'), orgId, user.id, id, JSON.stringify({ name, sanctionedAmount, status }), new Date().toISOString());
+
+    res.json({ ok: true });
+  });
+
+  apiRouter.get('/default-forms/expenditure', requireFinanceAccess, (req: AuthedRequest, res) => {
+    const orgId = req.authUser!.organizationId!;
+    const { grants, summary } = loadEnrichedGrants(orgId);
+
+    const projects = db
+      .prepare(`SELECT id, code, name FROM projects WHERE organization_id = ? ORDER BY name`)
+      .all(orgId) as { id: string; code: string; name: string }[];
+    const villages = db
+      .prepare(
+        `SELECT v.id, v.name, v.district_id AS districtId, d.name AS districtName, t.name AS talukaName
+         FROM villages v
+         JOIN districts d ON d.id = v.district_id
+         JOIN talukas t ON t.id = v.taluka_id
+         WHERE v.organization_id = ? ORDER BY d.name, v.name`
+      )
+      .all(orgId);
+    const districts = db
+      .prepare(`SELECT id, name FROM districts WHERE organization_id = ? ORDER BY name`)
+      .all(orgId);
+    const approvers = db
+      .prepare(
+        `SELECT id, full_name AS fullName, role
+         FROM users
+         WHERE organization_id = ? AND is_active = 1
+           AND role IN ('NGO_ADMIN', 'DIRECTOR', 'FINANCE_HEAD', 'PROGRAM_MANAGER')
+         ORDER BY full_name`
+      )
+      .all(orgId);
+
+    const budgetHeads = Array.from(new Set(grants.map((g) => g.budgetHead).filter(Boolean)));
+
+    res.json({
+      schemaVersion: `fin-dyn-${grants.length}-${projects.length}`,
+      generatedAt: new Date().toISOString(),
+      boundMasterTables: ['grants', 'projects', 'districts', 'villages', 'users'],
+      grants,
+      summary,
+      budgetHeads,
+      projects,
+      districts,
+      villages,
+      approvers,
+      paymentModes: ['NEFT_RTGS', 'PFMS', 'UPI', 'CHEQUE', 'CASH'],
+      workflowStages: ['DRAFT', 'SUBMITTED', 'APPROVED', 'PAID'],
+    });
+  });
+
+  apiRouter.post('/finance/expenditure', requireFinanceAccess, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId!;
+    const b = req.body ?? {};
+
+    const grantId = b.grantId ? String(b.grantId).trim() : null;
+    const projectId = String(b.projectId ?? '').trim();
+    const budgetHead = String(b.budgetHead ?? '').trim();
+    const voucherNumber = String(b.voucherNumber ?? '').trim();
+    const transactionDate = String(b.transactionDate ?? new Date().toISOString().slice(0, 10)).trim();
+    const amount = Number(b.amount ?? 0);
+    const paymentMode = ['NEFT_RTGS', 'PFMS', 'UPI', 'CHEQUE', 'CASH'].includes(String(b.paymentMode ?? ''))
+      ? String(b.paymentMode)
+      : 'NEFT_RTGS';
+    const villageId = b.villageId ? String(b.villageId).trim() : null;
+    const vendorOrDonor = String(b.vendorOrDonor ?? '').trim() || null;
+    const approvedById = b.approvedById ? String(b.approvedById).trim() : null;
+    const description = String(b.remarks ?? b.description ?? '').trim() || null;
+    const status = b.status === 'DRAFT' ? 'DRAFT' : 'SUBMITTED';
+
+    if (!projectId || !budgetHead || !(amount > 0)) {
+      res.status(400).json({ error: 'Project, Budget Head, and positive Amount are required.' });
+      return;
+    }
+
+    let fundType: FundType = 'RESTRICTED';
+    let resolvedDistrictId: string | null = null;
+
+    if (grantId) {
+      const grant = db
+        .prepare(`SELECT id, fund_type, district_id FROM grants WHERE id = ? AND organization_id = ?`)
+        .get(grantId, orgId) as { id: string; fund_type: string; district_id: string | null } | undefined;
+      if (!grant) {
+        res.status(404).json({ error: 'Selected grant not found.' });
+        return;
+      }
+      fundType = grant.fund_type === 'UNRESTRICTED' ? 'UNRESTRICTED' : 'RESTRICTED';
+      resolvedDistrictId = grant.district_id;
+    }
+
+    if (villageId) {
+      const vRow = db
+        .prepare(`SELECT district_id FROM villages WHERE id = ? AND organization_id = ?`)
+        .get(villageId, orgId) as { district_id: string } | undefined;
+      if (vRow) resolvedDistrictId = vRow.district_id;
+    }
+
+    let receiptUrl: string | null = null;
+    if (b.receiptBase64 && typeof b.receiptBase64 === 'string') {
+      try {
+        receiptUrl = saveValidatedAttachment(b.receiptBase64, 'bill', ['png', 'jpg', 'webp', 'pdf']);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid receipt file' });
+        return;
+      }
+    }
+
+    const id = uid('fin');
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO financial_transactions (
+         id, organization_id, project_id, activity_id, grant_id, budget_head, fund_type,
+         village_id, district_id, payment_mode, receipt_url, approved_by_id,
+         type, category, amount, currency, transaction_date, voucher_number, vendor_or_donor, description, recorded_by_id, status
+       ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 'EXPENDITURE', ?, ?, 'INR', ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      orgId,
+      projectId,
+      grantId,
+      budgetHead,
+      fundType,
+      villageId,
+      resolvedDistrictId,
+      paymentMode,
+      receiptUrl,
+      approvedById,
+      budgetHead,
+      amount,
+      transactionDate,
+      voucherNumber || null,
+      vendorOrDonor,
+      description,
+      user.id,
+      status
+    );
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'EXPENDITURE_CREATED', 'FinancialTransaction', ?, ?, ?)`
+    ).run(
+      uid('aud'),
+      orgId,
+      user.id,
+      id,
+      JSON.stringify({ grantId, budgetHead, amount, paymentMode, status }),
+      now
+    );
+
+    res.status(201).json({ id, receiptUrl });
+  });
+
+  apiRouter.patch('/finance/:id/workflow', requireFinanceAccess, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId!;
+    const { id } = req.params;
+    const status = String(req.body?.status ?? '');
+    const allowed = ['DRAFT', 'SUBMITTED', 'APPROVED', 'PAID', 'REJECTED'];
+
+    if (!allowed.includes(status)) {
+      res.status(400).json({ error: `Status must be one of: ${allowed.join(', ')}` });
+      return;
+    }
+
+    const existing = db
+      .prepare(`SELECT id FROM financial_transactions WHERE id = ? AND organization_id = ?`)
+      .get(id, orgId);
+    if (!existing) {
+      res.status(404).json({ error: 'Transaction not found' });
+      return;
+    }
+
+    const approverId = status === 'APPROVED' || status === 'PAID' ? user.id : null;
+    db.prepare(
+      `UPDATE financial_transactions
+       SET status = ?, approved_by_id = COALESCE(?, approved_by_id)
+       WHERE id = ? AND organization_id = ?`
+    ).run(status, approverId, id, orgId);
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'EXPENDITURE_WORKFLOW_UPDATED', 'FinancialTransaction', ?, ?, ?)`
+    ).run(uid('aud'), orgId, user.id, id, JSON.stringify({ status }), new Date().toISOString());
+
+    res.json({ ok: true, status });
+  });
+
+  // =========================================================================
+  // MODULE 3: CUSTOM FORM AUTO-GENERATED DASHBOARD & AUTO-REPORT ANALYTICS
+  // =========================================================================
+
+  apiRouter.get('/forms/:id/auto-analytics', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId;
+    if (!orgId) {
+      res.status(400).json({ error: 'Organization context required' });
+      return;
+    }
+
+    const { id } = req.params;
+    const formRow = db
+      .prepare(
+        `SELECT f.*, p.name AS project_name, p.code AS project_code
+         FROM form_templates f
+         JOIN projects p ON p.id = f.project_id
+         WHERE f.id = ? AND f.organization_id = ?`
+      )
+      .get(id, orgId) as Record<string, unknown> | undefined;
+
+    if (!formRow) {
+      res.status(404).json({ error: 'Custom form not found' });
+      return;
+    }
+
+    const fields = (
+      db
+        .prepare(`SELECT * FROM form_fields WHERE form_id = ? ORDER BY order_index ASC`)
+        .all(id) as Record<string, unknown>[]
+    ).map((f) => ({
+      id: String(f.id),
+      fieldKey: String(f.field_key),
+      label: String(f.label),
+      fieldType: String(f.field_type) as FormField['fieldType'],
+      isRequired: Boolean(f.is_required),
+      orderIndex: Number(f.order_index),
+      optionsJson: f.options_json ? JSON.parse(String(f.options_json)) : null,
+    }));
+
+    const scope = getUserScopeFilter(user);
+    const subRows = db
+      .prepare(
+        `SELECT s.*, v.name AS village_name, v.latitude AS village_lat, v.longitude AS village_lng,
+                tk.name AS taluka_name, d.name AS district_name, u.full_name AS submitted_by_name
+         FROM form_submissions s
+         LEFT JOIN villages v ON v.id = s.village_id
+         LEFT JOIN talukas tk ON tk.id = v.taluka_id
+         LEFT JOIN districts d ON d.id = v.district_id
+         JOIN users u ON u.id = s.submitted_by_id
+         WHERE s.organization_id = ? AND s.form_id = ?
+         ORDER BY s.collected_at DESC`
+      )
+      .all(orgId, id) as Record<string, unknown>[];
+
+    const submissions = subRows
+      .filter((s) => {
+        if (scope.unrestricted) return true;
+        if (!scope.projectIds.includes(String(s.project_id))) return false;
+        if (s.village_id && !scope.villageIds.includes(String(s.village_id))) return false;
+        return true;
+      })
+      .map((s) => ({
+        id: String(s.id),
+        status: String(s.status) as any,
+        beneficiaryCount: Number(s.beneficiary_count ?? 0),
+        villageId: s.village_id ? String(s.village_id) : null,
+        villageName: s.village_name ? String(s.village_name) : null,
+        talukaName: s.taluka_name ? String(s.taluka_name) : null,
+        districtName: s.district_name ? String(s.district_name) : null,
+        submittedByName: String(s.submitted_by_name),
+        collectedAt: String(s.collected_at),
+        gpsLat: s.gps_lat !== null ? Number(s.gps_lat) : s.village_lat !== null ? Number(s.village_lat) : null,
+        gpsLng: s.gps_lng !== null ? Number(s.gps_lng) : s.village_lng !== null ? Number(s.village_lng) : null,
+        dataJson: JSON.parse(String(s.data_json || '{}')) as Record<string, unknown>,
+      }));
+
+    const analytics = buildCustomFormAutoAnalytics(fields, submissions);
+
+    res.json({
+      form: {
+        id: String(formRow.id),
+        title: String(formRow.title),
+        description: formRow.description ? String(formRow.description) : null,
+        projectName: `${formRow.project_code} — ${formRow.project_name}`,
+        fields,
+      },
+      analytics,
+      submissions,
+    });
+  });
+
+  // =========================================================================
+  // MODULE 4: CENTRAL REPORTS & ANALYTICS HUB + AI SUMMARY + SCHEDULES
+  // =========================================================================
+
+  apiRouter.get('/reports/catalog', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId;
+    if (!orgId) {
+      res.json({ catalog: [], filters: {} });
+      return;
+    }
+
+    const canFinance = FINANCE_ROLES.includes(user.role);
+    const scope = getUserScopeFilter(user);
+
+    const customForms = db
+      .prepare(
+        `SELECT f.id, f.title, p.code AS project_code,
+                (SELECT COUNT(*) FROM form_submissions s WHERE s.form_id = f.id) AS submission_count
+         FROM form_templates f
+         JOIN projects p ON p.id = f.project_id
+         WHERE f.organization_id = ?
+         ORDER BY f.created_at DESC`
+      )
+      .all(orgId) as { id: string; title: string; project_code: string; submission_count: number }[];
+
+    const catalog: {
+      key: string;
+      module: 'MODULE_1' | 'MODULE_2' | 'CUSTOM_FORM';
+      title: string;
+      subtitle: string;
+      recordCount?: number;
+    }[] = [
+      {
+        key: 'module1_activities',
+        module: 'MODULE_1',
+        title: 'Projects, Targets & Daily Field Progress',
+        subtitle: 'Indicator achievement vs target, beneficiaries, and village progress',
+      },
+    ];
+
+    if (canFinance) {
+      catalog.push({
+        key: 'module2_finance',
+        module: 'MODULE_2',
+        title: 'Finance, Grants & Expenditure Utilization',
+        subtitle: 'Sanctioned vs Utilized, Burn Rate, Restricted vs Unrestricted funds',
+      });
+    }
+
+    for (const f of customForms) {
+      catalog.push({
+        key: `form:${f.id}`,
+        module: 'CUSTOM_FORM',
+        title: f.title,
+        subtitle: `Auto-Generated Custom Form Report · ${f.project_code}`,
+        recordCount: Number(f.submission_count ?? 0),
+      });
+    }
+
+    const projects = (
+      db
+        .prepare(`SELECT id, code, name FROM projects WHERE organization_id = ? ORDER BY name`)
+        .all(orgId) as { id: string; code: string; name: string }[]
+    ).filter((p) => scope.unrestricted || scope.projectIds.includes(p.id));
+
+    const targets = db
+      .prepare(`SELECT id, title, project_id AS projectId FROM targets WHERE organization_id = ? ORDER BY title`)
+      .all(orgId);
+    const districts = db
+      .prepare(`SELECT id, name FROM districts WHERE organization_id = ? ORDER BY name`)
+      .all(orgId);
+    const talukas = db
+      .prepare(`SELECT id, name, district_id AS districtId FROM talukas WHERE organization_id = ? ORDER BY name`)
+      .all(orgId);
+    const villages = (
+      db
+        .prepare(
+          `SELECT id, name, taluka_id AS talukaId, district_id AS districtId, latitude, longitude
+           FROM villages WHERE organization_id = ? ORDER BY name`
+        )
+        .all(orgId) as { id: string; name: string; talukaId: string; districtId: string; latitude: number | null; longitude: number | null }[]
+    ).filter((v) => scope.unrestricted || scope.villageIds.includes(v.id));
+
+    const grants = canFinance
+      ? db
+          .prepare(`SELECT id, name, donor_name AS donorName FROM grants WHERE organization_id = ? ORDER BY name`)
+          .all(orgId)
+      : [];
+
+    const users = db
+      .prepare(`SELECT id, full_name AS fullName, role FROM users WHERE organization_id = ? AND is_active = 1 ORDER BY full_name`)
+      .all(orgId);
+
+    res.json({
+      catalog,
+      filters: { projects, targets, districts, talukas, villages, grants, users },
+    });
+  });
+
+  apiRouter.get('/reports/dataset/:reportKey', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId;
+    if (!orgId) {
+      res.status(400).json({ error: 'Organization context required' });
+      return;
+    }
+
+    const reportKey = String(req.params.reportKey || 'module1_activities');
+    const q = {
+      startDate: String(req.query.startDate ?? ''),
+      endDate: String(req.query.endDate ?? ''),
+      projectId: String(req.query.projectId ?? 'ALL'),
+      targetId: String(req.query.targetId ?? 'ALL'),
+      districtId: String(req.query.districtId ?? 'ALL'),
+      talukaId: String(req.query.talukaId ?? 'ALL'),
+      villageId: String(req.query.villageId ?? 'ALL'),
+      grantId: String(req.query.grantId ?? 'ALL'),
+      userId: String(req.query.userId ?? 'ALL'),
+    };
+    const scope = getUserScopeFilter(user);
+
+    // --- MODULE 2: FINANCE REPORT (STRICT RBAC) ---
+    if (reportKey === 'module2_finance') {
+      if (!FINANCE_ROLES.includes(user.role)) {
+        res.status(403).json({ error: 'Forbidden: Finance reports are restricted to authorized finance roles.' });
+        return;
+      }
+
+      const { grants, summary } = loadEnrichedGrants(orgId);
+      const rawTx = db
+        .prepare(
+          `SELECT f.*, p.code AS project_code, p.name AS project_name,
+                  g.name AS grant_name, v.name AS village_name, v.latitude AS village_lat, v.longitude AS village_lng,
+                  d.name AS district_name, u.full_name AS recorded_by_name
+           FROM financial_transactions f
+           JOIN projects p ON p.id = f.project_id
+           LEFT JOIN grants g ON g.id = f.grant_id
+           LEFT JOIN villages v ON v.id = f.village_id
+           LEFT JOIN districts d ON d.id = COALESCE(f.district_id, v.district_id)
+           JOIN users u ON u.id = f.recorded_by_id
+           WHERE f.organization_id = ?
+           ORDER BY f.transaction_date DESC`
+        )
+        .all(orgId) as Record<string, unknown>[];
+
+      const filteredTx = rawTx.filter((r) => {
+        if (q.projectId !== 'ALL' && String(r.project_id) !== q.projectId) return false;
+        if (q.grantId !== 'ALL' && String(r.grant_id ?? '') !== q.grantId) return false;
+        if (q.districtId !== 'ALL' && String(r.district_id ?? '') !== q.districtId) return false;
+        if (q.villageId !== 'ALL' && String(r.village_id ?? '') !== q.villageId) return false;
+        if (q.userId !== 'ALL' && String(r.recorded_by_id) !== q.userId) return false;
+        if (q.startDate && String(r.transaction_date) < q.startDate) return false;
+        if (q.endDate && String(r.transaction_date) > q.endDate) return false;
+        return true;
+      });
+
+      const totalExp = filteredTx
+        .filter((t) => t.type === 'EXPENDITURE' && t.status !== 'REJECTED')
+        .reduce((acc, t) => acc + Number(t.amount), 0);
+
+      const monthMap = new Map<string, number>();
+      const headMap = new Map<string, number>();
+      const villageMap = new Map<string, { id: string; name: string; lat: number; lng: number; value: number; count: number }>();
+
+      for (const t of filteredTx) {
+        if (t.type !== 'EXPENDITURE' || t.status === 'REJECTED') continue;
+        const m = String(t.transaction_date).slice(0, 7);
+        monthMap.set(m, (monthMap.get(m) ?? 0) + Number(t.amount));
+        const head = String(t.budget_head || t.category || 'General');
+        headMap.set(head, (headMap.get(head) ?? 0) + Number(t.amount));
+        if (t.village_id && t.village_lat !== null && t.village_lng !== null) {
+          const vid = String(t.village_id);
+          const curr = villageMap.get(vid) ?? {
+            id: vid,
+            name: String(t.village_name),
+            lat: Number(t.village_lat),
+            lng: Number(t.village_lng),
+            value: 0,
+            count: 0,
+          };
+          curr.value += Number(t.amount);
+          curr.count += 1;
+          villageMap.set(vid, curr);
+        }
+      }
+
+      res.json({
+        reportKey,
+        module: 'MODULE_2',
+        title: 'Finance, Grants & Expenditure Utilization',
+        kpis: [
+          { label: 'Total Sanctioned (INR)', value: `₹${summary.totalSanctioned.toLocaleString('en-IN')}` },
+          { label: 'Filtered Expenditure', value: `₹${totalExp.toLocaleString('en-IN')}` },
+          { label: 'Overall Burn Rate', value: `${summary.overallBurnRatePct}%` },
+          {
+            label: 'Restricted / Unrestricted',
+            value: `${Math.round((summary.restrictedSanctioned / Math.max(1, summary.totalSanctioned)) * 100)}% / ${Math.round((summary.unrestrictedSanctioned / Math.max(1, summary.totalSanctioned)) * 100)}%`,
+          },
+        ],
+        columns: [
+          'Date',
+          'Grant',
+          'Budget Head',
+          'Fund Type',
+          'Project',
+          'Village',
+          'Voucher',
+          'Payment Mode',
+          'Status',
+          'Amount (INR)',
+        ],
+        rows: filteredTx.map((t) => ({
+          Date: String(t.transaction_date),
+          Grant: t.grant_name ? String(t.grant_name) : String(t.vendor_or_donor || 'Direct'),
+          'Budget Head': String(t.budget_head || t.category),
+          'Fund Type': String(t.fund_type || 'RESTRICTED'),
+          Project: `${t.project_code} — ${t.project_name}`,
+          Village: t.village_name ? String(t.village_name) : '—',
+          Voucher: t.voucher_number ? String(t.voucher_number) : '—',
+          'Payment Mode': t.payment_mode ? String(t.payment_mode) : '—',
+          Status: String(t.status),
+          'Amount (INR)': Number(t.amount),
+        })),
+        analyzedSummaryRows: grants.map((g) => ({
+          Grant: g.name,
+          Donor: g.donorName,
+          'Fund Type': g.fundType,
+          'Budget Head': g.budgetHead,
+          'Sanctioned (INR)': g.sanctionedAmount,
+          'Utilized (INR)': g.utilizedAmount,
+          'Balance (INR)': g.balanceAmount,
+          'Burn Rate (%)': g.burnRatePct,
+        })),
+        charts: {
+          trendLabel: 'Monthly Expenditure Trend (INR)',
+          trend: Array.from(monthMap.entries())
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([label, value]) => ({ label, value })),
+          breakdownLabel: 'Expenditure by Budget Head (INR)',
+          breakdown: Array.from(headMap.entries())
+            .map(([name, value]) => ({ name, value }))
+            .sort((a, b) => b.value - a.value),
+        },
+        mapPoints: Array.from(villageMap.values()).map((p) => ({
+          ...p,
+          metricLabel: `₹${p.value.toLocaleString('en-IN')} (${p.count} vouchers)`,
+        })),
+      });
+      return;
+    }
+
+    // --- MODULE 3: CUSTOM FORM REPORT ---
+    if (reportKey.startsWith('form:')) {
+      const formId = reportKey.slice(5);
+      const formRow = db
+        .prepare(
+          `SELECT f.*, p.code AS project_code, p.name AS project_name
+           FROM form_templates f
+           JOIN projects p ON p.id = f.project_id
+           WHERE f.id = ? AND f.organization_id = ?`
+        )
+        .get(formId, orgId) as Record<string, unknown> | undefined;
+
+      if (!formRow) {
+        res.status(404).json({ error: 'Custom form report not found' });
+        return;
+      }
+
+      const fields = (
+        db
+          .prepare(`SELECT * FROM form_fields WHERE form_id = ? ORDER BY order_index ASC`)
+          .all(formId) as Record<string, unknown>[]
+      ).map((f) => ({
+        fieldKey: String(f.field_key),
+        label: String(f.label),
+        fieldType: String(f.field_type) as FormField['fieldType'],
+      }));
+
+      const subRows = db
+        .prepare(
+          `SELECT s.*, v.name AS village_name, v.taluka_id, v.district_id, v.latitude AS v_lat, v.longitude AS v_lng,
+                  tk.name AS taluka_name, d.name AS district_name, u.full_name AS submitted_by_name
+           FROM form_submissions s
+           LEFT JOIN villages v ON v.id = s.village_id
+           LEFT JOIN talukas tk ON tk.id = v.taluka_id
+           LEFT JOIN districts d ON d.id = v.district_id
+           JOIN users u ON u.id = s.submitted_by_id
+           WHERE s.organization_id = ? AND s.form_id = ?
+           ORDER BY s.collected_at DESC`
+        )
+        .all(orgId, formId) as Record<string, unknown>[];
+
+      const filtered = subRows.filter((s) => {
+        if (!scope.unrestricted) {
+          if (!scope.projectIds.includes(String(s.project_id))) return false;
+          if (s.village_id && !scope.villageIds.includes(String(s.village_id))) return false;
+        }
+        if (q.projectId !== 'ALL' && String(s.project_id) !== q.projectId) return false;
+        if (q.districtId !== 'ALL' && String(s.district_id ?? '') !== q.districtId) return false;
+        if (q.talukaId !== 'ALL' && String(s.taluka_id ?? '') !== q.talukaId) return false;
+        if (q.villageId !== 'ALL' && String(s.village_id ?? '') !== q.villageId) return false;
+        if (q.userId !== 'ALL' && String(s.submitted_by_id) !== q.userId) return false;
+        const dStr = String(s.collected_at).slice(0, 10);
+        if (q.startDate && dStr < q.startDate) return false;
+        if (q.endDate && dStr > q.endDate) return false;
+        return true;
+      });
+
+      const parsedSubs = filtered.map((s) => ({
+        status: String(s.status) as any,
+        beneficiaryCount: Number(s.beneficiary_count ?? 0),
+        villageName: s.village_name ? String(s.village_name) : 'Unassigned',
+        collectedAt: String(s.collected_at),
+        dataJson: JSON.parse(String(s.data_json || '{}')) as Record<string, unknown>,
+      }));
+
+      const analytics = buildCustomFormAutoAnalytics(fields, parsedSubs);
+      const mapAcc = new Map<string, { id: string; name: string; lat: number; lng: number; value: number; count: number }>();
+
+      for (const s of filtered) {
+        const lat = s.gps_lat !== null ? Number(s.gps_lat) : s.v_lat !== null ? Number(s.v_lat) : null;
+        const lng = s.gps_lng !== null ? Number(s.gps_lng) : s.v_lng !== null ? Number(s.v_lng) : null;
+        if (lat !== null && lng !== null) {
+          const key = String(s.village_id || s.id);
+          const curr = mapAcc.get(key) ?? {
+            id: key,
+            name: s.village_name ? String(s.village_name) : 'Field Location',
+            lat,
+            lng,
+            value: 0,
+            count: 0,
+          };
+          curr.value += Number(s.beneficiary_count ?? 0);
+          curr.count += 1;
+          mapAcc.set(key, curr);
+        }
+      }
+
+      const dynamicCols = fields.slice(0, 4).map((f) => f.label);
+      const columns = ['Date', 'Village', 'Taluka', 'Submitted By', 'Status', 'Beneficiaries', ...dynamicCols];
+
+      res.json({
+        reportKey,
+        module: 'CUSTOM_FORM',
+        title: String(formRow.title),
+        kpis: [
+          { label: 'Total Submissions', value: String(analytics.totalSubmissions) },
+          { label: 'Approved Records', value: String(analytics.approvedCount) },
+          { label: 'Total Beneficiaries', value: analytics.totalBeneficiaries.toLocaleString('en-IN') },
+          { label: analytics.primaryMetricLabel, value: analytics.primaryMetricSum.toLocaleString('en-IN') },
+        ],
+        columns,
+        rows: filtered.map((s) => {
+          const dj = JSON.parse(String(s.data_json || '{}')) as Record<string, unknown>;
+          const row: Record<string, unknown> = {
+            Date: String(s.collected_at).slice(0, 10),
+            Village: s.village_name ? String(s.village_name) : '—',
+            Taluka: s.taluka_name ? String(s.taluka_name) : '—',
+            'Submitted By': String(s.submitted_by_name),
+            Status: String(s.status),
+            Beneficiaries: Number(s.beneficiary_count ?? 0),
+          };
+          for (const f of fields.slice(0, 4)) {
+            const val = dj[f.fieldKey];
+            row[f.label] = typeof val === 'boolean' ? (val ? 'Yes' : 'No') : val ?? '—';
+          }
+          return row;
+        }),
+        analyzedSummaryRows: analytics.geographySeries.map((g) => ({
+          Village: g.name,
+          Submissions: g.submissions,
+          Beneficiaries: g.beneficiaries,
+        })),
+        charts: {
+          trendLabel: 'Monthly Submission & Beneficiary Trend',
+          trend: analytics.trendSeries.map((t) => ({ label: t.month, value: t.beneficiaries, secondary: t.submissions })),
+          breakdownLabel: analytics.categoryBreakdown
+            ? `Split by ${analytics.categoryBreakdown.fieldLabel}`
+            : 'Village Beneficiary Distribution',
+          breakdown: analytics.categoryBreakdown
+            ? analytics.categoryBreakdown.items
+            : analytics.geographySeries.map((g) => ({ name: g.name, value: g.beneficiaries })),
+        },
+        mapPoints: Array.from(mapAcc.values()).map((p) => ({
+          ...p,
+          metricLabel: `${p.value.toLocaleString('en-IN')} beneficiaries (${p.count} records)`,
+        })),
+      });
+      return;
+    }
+
+    // --- MODULE 1: PROJECTS, TARGETS & DAILY ACTIVITIES REPORT ---
+    const rows = db
+      .prepare(
+        `SELECT e.*, t.title AS target_title, t.unit AS target_unit, t.level AS target_level,
+                p.code AS project_code, p.name AS project_name,
+                a.name AS activity_name,
+                d.name AS district_name, tk.name AS taluka_name,
+                v.name AS village_name, v.latitude AS v_lat, v.longitude AS v_lng,
+                u.full_name AS submitted_by_name
+         FROM daily_activity_entries e
+         JOIN targets t ON t.id = e.target_id
+         JOIN projects p ON p.id = e.project_id
+         LEFT JOIN activities a ON a.id = e.activity_id
+         LEFT JOIN districts d ON d.id = e.district_id
+         LEFT JOIN talukas tk ON tk.id = e.taluka_id
+         LEFT JOIN villages v ON v.id = e.village_id
+         JOIN users u ON u.id = e.submitted_by_id
+         WHERE e.organization_id = ?
+         ORDER BY e.activity_date DESC`
+      )
+      .all(orgId) as Record<string, unknown>[];
+
+    const filtered = rows.filter((r) => {
+      if (!scope.unrestricted) {
+        if (!scope.projectIds.includes(String(r.project_id))) return false;
+        if (r.village_id && !scope.villageIds.includes(String(r.village_id))) return false;
+      }
+      if (q.projectId !== 'ALL' && String(r.project_id) !== q.projectId) return false;
+      if (q.targetId !== 'ALL' && String(r.target_id) !== q.targetId) return false;
+      if (q.districtId !== 'ALL' && String(r.district_id ?? '') !== q.districtId) return false;
+      if (q.talukaId !== 'ALL' && String(r.taluka_id ?? '') !== q.talukaId) return false;
+      if (q.villageId !== 'ALL' && String(r.village_id ?? '') !== q.villageId) return false;
+      if (q.userId !== 'ALL' && String(r.submitted_by_id) !== q.userId) return false;
+      if (q.startDate && String(r.activity_date) < q.startDate) return false;
+      if (q.endDate && String(r.activity_date) > q.endDate) return false;
+      return true;
+    });
+
+    const totalAchieved = filtered.reduce((acc, r) => acc + Number(r.achieved_qty ?? 0), 0);
+    const totalBen = filtered.reduce((acc, r) => acc + Number(r.beneficiaries_count ?? 0), 0);
+    const warnedCount = filtered.filter((r) => Boolean(r.exceeded_target_warning)).length;
+
+    const monthMap = new Map<string, number>();
+    const indicatorMap = new Map<string, { title: string; target: number; achieved: number; beneficiaries: number }>();
+    const mapAcc = new Map<string, { id: string; name: string; lat: number; lng: number; value: number; count: number }>();
+
+    for (const r of filtered) {
+      const m = String(r.activity_date).slice(0, 7);
+      monthMap.set(m, (monthMap.get(m) ?? 0) + Number(r.beneficiaries_count ?? 0));
+
+      const tid = String(r.target_id);
+      const currInd = indicatorMap.get(tid) ?? {
+        title: String(r.target_title),
+        target: Number(r.target_qty ?? 0),
+        achieved: 0,
+        beneficiaries: 0,
+      };
+      currInd.achieved += Number(r.achieved_qty ?? 0);
+      currInd.beneficiaries += Number(r.beneficiaries_count ?? 0);
+      indicatorMap.set(tid, currInd);
+
+      const lat = r.gps_lat !== null ? Number(r.gps_lat) : r.v_lat !== null ? Number(r.v_lat) : null;
+      const lng = r.gps_lng !== null ? Number(r.gps_lng) : r.v_lng !== null ? Number(r.v_lng) : null;
+      if (lat !== null && lng !== null) {
+        const key = String(r.village_id || r.id);
+        const currMap = mapAcc.get(key) ?? {
+          id: key,
+          name: r.village_name ? String(r.village_name) : 'Field Site',
+          lat,
+          lng,
+          value: 0,
+          count: 0,
+        };
+        currMap.value += Number(r.beneficiaries_count ?? 0);
+        currMap.count += 1;
+        mapAcc.set(key, currMap);
+      }
+    }
+
+    res.json({
+      reportKey,
+      module: 'MODULE_1',
+      title: 'Projects, Targets & Daily Field Progress',
+      kpis: [
+        { label: 'Activity Logs', value: String(filtered.length) },
+        { label: 'Total Achieved Qty', value: totalAchieved.toLocaleString('en-IN') },
+        { label: 'Beneficiaries Reached', value: totalBen.toLocaleString('en-IN') },
+        { label: 'Over-Target Alerts', value: String(warnedCount) },
+      ],
+      columns: [
+        'Date',
+        'Mode',
+        'Indicator',
+        'Project',
+        'Village',
+        'District',
+        'Achieved',
+        'Target',
+        'Beneficiaries',
+        'Staff',
+        'Status',
+      ],
+      rows: filtered.map((r) => ({
+        Date: String(r.activity_date),
+        Mode: String(r.entry_mode),
+        Indicator: String(r.target_title),
+        Project: `${r.project_code} — ${r.project_name}`,
+        Village: r.village_name ? String(r.village_name) : '—',
+        District: r.district_name ? String(r.district_name) : '—',
+        Achieved: `${Number(r.achieved_qty)} ${String(r.target_unit ?? '')}`.trim(),
+        Target: `${Number(r.target_qty)} ${String(r.target_unit ?? '')}`.trim(),
+        Beneficiaries: Number(r.beneficiaries_count ?? 0),
+        Staff: String(r.submitted_by_name),
+        Status: String(r.status),
+      })),
+      analyzedSummaryRows: Array.from(indicatorMap.values()).map((i) => ({
+        Indicator: i.title,
+        Target: i.target,
+        Achieved: i.achieved,
+        'Attainment (%)': i.target > 0 ? Math.round((i.achieved / i.target) * 1000) / 10 : 0,
+        Beneficiaries: i.beneficiaries,
+      })),
+      charts: {
+        trendLabel: 'Monthly Beneficiaries Reached',
+        trend: Array.from(monthMap.entries())
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([label, value]) => ({ label, value })),
+        breakdownLabel: 'Beneficiaries by Indicator',
+        breakdown: Array.from(indicatorMap.values()).map((i) => ({
+          name: i.title.slice(0, 26),
+          value: i.beneficiaries,
+        })),
+      },
+      mapPoints: Array.from(mapAcc.values()).map((p) => ({
+        ...p,
+        metricLabel: `${p.value.toLocaleString('en-IN')} beneficiaries (${p.count} activities)`,
+      })),
+    });
+  });
+
+  apiRouter.post('/reports/analyze-dataset', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId;
+    if (!orgId) {
+      res.status(400).json({ error: 'Organization context required' });
+      return;
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+      res.status(503).json({
+        error:
+          'GEMINI_API_KEY is not configured. Please add your Gemini API key in Settings > Secrets to generate AI analytical summaries.',
+      });
+      return;
+    }
+
+    const { reportTitle, kpis, summaryRows, sampleRows, filters, language } = req.body ?? {};
+    if (!reportTitle) {
+      res.status(400).json({ error: 'Report title and dataset are required.' });
+      return;
+    }
+
+    const langInstruction =
+      language === 'mr'
+        ? 'Write the entire analytical summary in clear, professional Marathi (मराठी) with clean headings and bullet points.'
+        : 'Write the analytical summary in clear, executive English.';
+
+    const prompt = `You are a Principal NGO Monitoring, Evaluation & Finance Analyst reviewing the report "${String(reportTitle)}".
+${langInstruction}
+
+LIVE FILTERED DATASET:
+- Filters: ${JSON.stringify(filters ?? {})}
+- Key KPIs: ${JSON.stringify(kpis ?? [])}
+- Aggregated Summary Table: ${JSON.stringify((summaryRows ?? []).slice(0, 20))}
+- Recent Sample Records (up to 15): ${JSON.stringify((sampleRows ?? []).slice(0, 15))}
+
+Produce a concise, actionable multi-section Markdown analytical summary covering ALL 5 headings:
+## 1. Key Trends
+## 2. Gaps vs Target / Budget
+## 3. Top & Bottom Performers
+## 4. Anomalies & Data Quality Alerts
+## 5. Actionable Recommendations (Next 30 Days)
+Cite only real numbers from the dataset above.`;
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+
+      const candidateModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-4-neon'];
+      let markdown = '';
+      let lastErr: unknown = null;
+      for (const modelName of candidateModels) {
+        try {
+          const response = await ai.models.generateContent({
+            model: modelName,
+            contents: prompt,
+          });
+          if (response.text?.trim()) {
+            markdown = response.text.trim();
+            break;
+          }
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes('503') && !msg.includes('UNAVAILABLE') && !msg.includes('high demand')) {
+            throw err;
+          }
+        }
+      }
+
+      if (!markdown) {
+        if (lastErr) throw lastErr;
+        res.status(502).json({ error: 'AI service returned an empty summary.' });
+        return;
+      }
+
+      res.json({ markdown });
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'AI summary generation failed';
+      res.status(502).json({ error: rawMsg });
+    }
+  });
+
+  // --- SCHEDULED EMAIL REPORTS ---
+
+  apiRouter.get('/reports/schedules', requireAuth, (req: AuthedRequest, res) => {
+    const orgId = req.authUser!.organizationId;
+    if (!orgId) {
+      res.json({ schedules: [] });
+      return;
+    }
+    const rows = db
+      .prepare(
+        `SELECT s.*, u.full_name AS created_by_name
+         FROM scheduled_reports s
+         JOIN users u ON u.id = s.created_by_id
+         WHERE s.organization_id = ?
+         ORDER BY s.created_at DESC`
+      )
+      .all(orgId) as Record<string, unknown>[];
+
+    res.json({
+      schedules: rows.map((r) => ({
+        id: String(r.id),
+        organizationId: String(r.organization_id),
+        reportKey: String(r.report_key),
+        reportTitle: String(r.report_title),
+        frequency: String(r.frequency),
+        recipients: JSON.parse(String(r.recipients_json || '[]')),
+        format: String(r.format),
+        filtersJson: JSON.parse(String(r.filters_json || '{}')),
+        isActive: Boolean(r.is_active),
+        createdByName: String(r.created_by_name),
+        nextRunAt: String(r.next_run_at),
+        createdAt: String(r.created_at),
+      })),
+    });
+  });
+
+  apiRouter.post('/reports/schedules', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId!;
+    const b = req.body ?? {};
+    const reportKey = String(b.reportKey ?? '').trim();
+    const reportTitle = String(b.reportTitle ?? '').trim();
+    const frequency = ['DAILY', 'WEEKLY', 'MONTHLY'].includes(String(b.frequency))
+      ? (String(b.frequency) as 'DAILY' | 'WEEKLY' | 'MONTHLY')
+      : 'WEEKLY';
+    const format = ['EXCEL', 'CSV', 'PDF'].includes(String(b.format)) ? String(b.format) : 'EXCEL';
+    const rawRecipients: string[] = Array.isArray(b.recipients)
+      ? b.recipients
+      : String(b.recipients ?? '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const validEmails = rawRecipients.filter((e) => emailRegex.test(e));
+
+    if (!reportKey || !reportTitle || validEmails.length === 0) {
+      res.status(400).json({ error: 'Report selection and at least one valid recipient email are required.' });
+      return;
+    }
+    if (reportKey === 'module2_finance' && !FINANCE_ROLES.includes(user.role)) {
+      res.status(403).json({ error: 'Forbidden: Cannot schedule restricted finance reports.' });
+      return;
+    }
+
+    const id = uid('sch');
+    const now = new Date().toISOString();
+    const nextRunAt = computeNextRunIso(frequency);
+    db.prepare(
+      `INSERT INTO scheduled_reports (id, organization_id, report_key, report_title, frequency, recipients_json, format, filters_json, is_active, created_by_id, next_run_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+    ).run(
+      id,
+      orgId,
+      reportKey,
+      reportTitle,
+      frequency,
+      JSON.stringify(validEmails),
+      format,
+      JSON.stringify(b.filters ?? {}),
+      user.id,
+      nextRunAt,
+      now
+    );
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'REPORT_SCHEDULED', 'ScheduledReport', ?, ?, ?)`
+    ).run(uid('aud'), orgId, user.id, id, JSON.stringify({ reportKey, frequency, recipients: validEmails }), now);
+
+    res.status(201).json({ id, nextRunAt });
+  });
+
+  apiRouter.delete('/reports/schedules/:id', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId!;
+    const { id } = req.params;
+    const result = db
+      .prepare(`DELETE FROM scheduled_reports WHERE id = ? AND organization_id = ?`)
+      .run(id, orgId);
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Schedule not found' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // --- AUDIT LOGS (LEADERSHIP) ---
+
+  apiRouter.get('/audit-logs', requireRole(LEADERSHIP_ROLES), (req: AuthedRequest, res) => {
+    const orgId = req.authUser!.organizationId!;
+    const rows = db
+      .prepare(
+        `SELECT a.*, u.full_name AS actor_name
+         FROM audit_logs a
+         LEFT JOIN users u ON u.id = a.actor_id
+         WHERE a.organization_id = ?
+         ORDER BY a.created_at DESC
+         LIMIT 50`
+      )
+      .all(orgId);
+    res.json({ logs: rows });
+  });
+}

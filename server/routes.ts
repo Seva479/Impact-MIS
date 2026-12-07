@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
 import express from 'express';
 import { GoogleGenAI } from '@google/genai';
 import {
@@ -15,6 +18,7 @@ import {
   seedDatabaseIfEmpty,
   uid,
 } from './db';
+import { registerDynamicModuleRoutes } from './dynamicRoutes';
 import {
   buildExcelTemplate,
   computeTargetAttainment,
@@ -49,6 +53,102 @@ function isValidUrl(val: string | null | undefined): boolean {
     return false;
   }
 }
+
+const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+const MAX_MEDIA_BYTES = 2 * 1024 * 1024; // 2 MB
+
+function detectRasterImageExt(buf: Buffer): 'png' | 'jpg' | 'webp' | null {
+  if (buf.length < 12) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return 'png';
+  }
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'jpg';
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'webp';
+  }
+  return null;
+}
+
+function saveValidatedBrandingImage(
+  dataUrl: string,
+  kind: 'logo' | 'photo'
+): { url: string } | { error: string } {
+  const match = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(dataUrl.trim());
+  if (!match) {
+    return { error: 'Only PNG, JPG, and WebP images are supported.' };
+  }
+
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.length === 0) {
+    return { error: 'Uploaded image file is empty.' };
+  }
+  if (buffer.length > MAX_MEDIA_BYTES) {
+    return { error: 'Image size must be 2 MB or less.' };
+  }
+
+  const detectedExt = detectRasterImageExt(buffer);
+  if (!detectedExt) {
+    return { error: 'Invalid or corrupted image file. Please upload a valid PNG, JPG, or WebP.' };
+  }
+
+  const fileName = `${kind}_${crypto.randomUUID()}.${detectedExt}`;
+  const targetPath = path.resolve(UPLOADS_DIR, fileName);
+  if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
+    return { error: 'Invalid storage path.' };
+  }
+
+  fs.writeFileSync(targetPath, buffer);
+  return { url: `/api/uploads/${fileName}` };
+}
+
+function safeRemoveBrandingImage(url: string | null | undefined) {
+  if (!url) return;
+  const match = /^\/api\/uploads\/((?:logo|photo)_[0-9a-f-]+\.(?:png|jpg|webp))$/.exec(url);
+  if (!match) return;
+  const targetPath = path.resolve(UPLOADS_DIR, match[1]);
+  if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) return;
+  try {
+    if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+  } catch {
+    // ignore cleanup error
+  }
+}
+
+apiRouter.get('/uploads/:filename', (req, res) => {
+  const filename = String(req.params.filename ?? '');
+  const match = /^((?:logo|photo|field_photo|bill)_[0-9a-f-]+\.(png|jpg|webp|pdf))$/.exec(filename);
+  if (!match) {
+    res.status(404).end();
+    return;
+  }
+  const targetPath = path.resolve(UPLOADS_DIR, match[1]);
+  if (!targetPath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(targetPath)) {
+    res.status(404).end();
+    return;
+  }
+  const ext = match[2];
+  const contentType =
+    ext === 'png'
+      ? 'image/png'
+      : ext === 'webp'
+        ? 'image/webp'
+        : ext === 'pdf'
+          ? 'application/pdf'
+          : 'image/jpeg';
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.sendFile(targetPath);
+});
 
 // ==========================================
 // 1. AUTHENTICATION
@@ -404,6 +504,85 @@ apiRouter.patch(
   }
 );
 
+apiRouter.delete(
+  '/tenants/:id',
+  requireRole(['SUPER_ADMIN']),
+  (req: AuthedRequest, res) => {
+    const orgId = String(req.params.id ?? '').trim();
+    if (!orgId) {
+      res.status(400).json({ error: 'Invalid organization identifier' });
+      return;
+    }
+
+    const existing = db
+      .prepare(`SELECT id, name, slug, email, logo_url, photo_url FROM organizations WHERE id = ?`)
+      .get(orgId) as
+      | {
+          id: string;
+          name: string;
+          slug: string;
+          email: string;
+          logo_url: string | null;
+          photo_url: string | null;
+        }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'NGO not found' });
+      return;
+    }
+
+    const hasSuperAdmin = db
+      .prepare(`SELECT id FROM users WHERE organization_id = ? AND role = 'SUPER_ADMIN'`)
+      .get(orgId);
+    if (hasSuperAdmin) {
+      res.status(403).json({ error: 'Cannot delete an organization linked to a Super Admin account' });
+      return;
+    }
+
+    db.exec('BEGIN');
+    try {
+      // Delete leaf/dependent tables referencing users(id) before deleting users & organization
+      db.prepare(`DELETE FROM form_submissions WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM bulk_import_jobs WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM dashboard_widgets WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM form_templates WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM financial_transactions WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM analytical_reports WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM targets WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM user_assignments WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM activities WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM projects WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM villages WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM talukas WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM districts WHERE organization_id = ?`).run(orgId);
+      db.prepare(`UPDATE users SET reporting_to_id = NULL WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM users WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM organizations WHERE id = ?`).run(orgId);
+
+      db.prepare(
+        `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+         VALUES (?, NULL, ?, 'TENANT_DELETED', 'ORGANIZATION', ?, ?, ?)`
+      ).run(
+        uid('aud'),
+        req.authUser!.id,
+        orgId,
+        JSON.stringify({ name: existing.name, slug: existing.slug, email: existing.email }),
+        new Date().toISOString()
+      );
+
+      db.exec('COMMIT');
+      safeRemoveBrandingImage(existing.logo_url);
+      safeRemoveBrandingImage(existing.photo_url);
+      res.json({ ok: true, id: orgId });
+    } catch (err) {
+      db.exec('ROLLBACK');
+      console.error('Delete NGO tenant error:', err);
+      res.status(500).json({ error: 'Failed to permanently delete NGO tenant' });
+    }
+  }
+);
+
 apiRouter.get(
   '/tenants/:id/staff',
   requireRole(['SUPER_ADMIN']),
@@ -541,6 +720,8 @@ apiRouter.get('/ngo-profile', requireAuth, (req: AuthedRequest, res) => {
       postalCode: r.postal_code ? String(r.postal_code) : '',
       status: String(r.status),
       subscriptionTier: String(r.subscription_tier),
+      logoUrl: r.logo_url ? String(r.logo_url) : null,
+      photoUrl: r.photo_url ? String(r.photo_url) : null,
     },
   });
 });
@@ -594,6 +775,111 @@ apiRouter.patch(
     );
 
     res.json({ updated: true });
+  }
+);
+
+apiRouter.post(
+  '/ngo-profile/media',
+  requireRole(['NGO_ADMIN']),
+  (req: AuthedRequest, res) => {
+    const orgId = req.authUser?.organizationId;
+    if (!orgId) {
+      res.status(403).json({ error: 'Organization context missing' });
+      return;
+    }
+
+    const kind = String(req.body?.kind ?? '');
+    const imageData = String(req.body?.imageData ?? '');
+    if (kind !== 'logo' && kind !== 'photo') {
+      res.status(400).json({ error: 'Media type must be logo or photo' });
+      return;
+    }
+
+    const saved = saveValidatedBrandingImage(imageData, kind);
+    if ('error' in saved) {
+      res.status(400).json({ error: saved.error });
+      return;
+    }
+
+    const current = db
+      .prepare(`SELECT logo_url, photo_url FROM organizations WHERE id = ?`)
+      .get(orgId) as { logo_url: string | null; photo_url: string | null } | undefined;
+
+    if (!current) {
+      safeRemoveBrandingImage(saved.url);
+      res.status(404).json({ error: 'Organization not found' });
+      return;
+    }
+
+    if (kind === 'logo') {
+      db.prepare(`UPDATE organizations SET logo_url = ? WHERE id = ?`).run(saved.url, orgId);
+      safeRemoveBrandingImage(current.logo_url);
+    } else {
+      db.prepare(`UPDATE organizations SET photo_url = ? WHERE id = ?`).run(saved.url, orgId);
+      safeRemoveBrandingImage(current.photo_url);
+    }
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'NGO_MEDIA_UPDATED', 'ORGANIZATION', ?, ?, ?)`
+    ).run(
+      uid('aud'),
+      orgId,
+      req.authUser!.id,
+      orgId,
+      JSON.stringify({ kind, url: saved.url }),
+      new Date().toISOString()
+    );
+
+    res.json({ ok: true, kind, url: saved.url });
+  }
+);
+
+apiRouter.delete(
+  '/ngo-profile/media/:kind',
+  requireRole(['NGO_ADMIN']),
+  (req: AuthedRequest, res) => {
+    const orgId = req.authUser?.organizationId;
+    const kind = String(req.params.kind ?? '');
+    if (!orgId) {
+      res.status(403).json({ error: 'Organization context missing' });
+      return;
+    }
+    if (kind !== 'logo' && kind !== 'photo') {
+      res.status(400).json({ error: 'Media type must be logo or photo' });
+      return;
+    }
+
+    const current = db
+      .prepare(`SELECT logo_url, photo_url FROM organizations WHERE id = ?`)
+      .get(orgId) as { logo_url: string | null; photo_url: string | null } | undefined;
+
+    if (!current) {
+      res.status(404).json({ error: 'Organization not found' });
+      return;
+    }
+
+    if (kind === 'logo') {
+      db.prepare(`UPDATE organizations SET logo_url = NULL WHERE id = ?`).run(orgId);
+      safeRemoveBrandingImage(current.logo_url);
+    } else {
+      db.prepare(`UPDATE organizations SET photo_url = NULL WHERE id = ?`).run(orgId);
+      safeRemoveBrandingImage(current.photo_url);
+    }
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'NGO_MEDIA_REMOVED', 'ORGANIZATION', ?, ?, ?)`
+    ).run(
+      uid('aud'),
+      orgId,
+      req.authUser!.id,
+      orgId,
+      JSON.stringify({ kind }),
+      new Date().toISOString()
+    );
+
+    res.json({ ok: true, kind });
   }
 );
 
@@ -1104,6 +1390,51 @@ apiRouter.post(
   }
 );
 
+apiRouter.delete(
+  '/projects/:id',
+  requireRole(LEADERSHIP_ROLES),
+  (req: AuthedRequest, res) => {
+    const orgId = req.authUser?.organizationId;
+    const projectId = String(req.params.id ?? '').trim();
+    if (!orgId || !projectId) {
+      res.status(400).json({ error: 'Invalid project identifier' });
+      return;
+    }
+
+    const existing = db
+      .prepare(`SELECT id, code, name FROM projects WHERE id = ? AND organization_id = ?`)
+      .get(projectId, orgId) as { id: string; code: string; name: string } | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+
+    const result = db
+      .prepare(`DELETE FROM projects WHERE id = ? AND organization_id = ?`)
+      .run(projectId, orgId);
+
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'PROJECT_DELETED', 'PROJECT', ?, ?, ?)`
+    ).run(
+      uid('aud'),
+      orgId,
+      req.authUser!.id,
+      projectId,
+      JSON.stringify({ code: existing.code, name: existing.name }),
+      new Date().toISOString()
+    );
+
+    res.json({ ok: true, id: projectId });
+  }
+);
+
 apiRouter.get('/activities', requireAuth, (req: AuthedRequest, res) => {
   const user = req.authUser!;
   if (!user.organizationId) {
@@ -1168,6 +1499,121 @@ apiRouter.post(
   }
 );
 
+apiRouter.patch(
+  '/activities/:id',
+  requireRole(LEADERSHIP_ROLES),
+  (req: AuthedRequest, res) => {
+    const orgId = req.authUser?.organizationId;
+    const activityId = String(req.params.id ?? '').trim();
+    if (!orgId || !activityId) {
+      res.status(400).json({ error: 'Invalid activity identifier' });
+      return;
+    }
+
+    const existing = db
+      .prepare(
+        `SELECT id, project_id AS projectId, name, unit, category
+         FROM activities WHERE id = ? AND organization_id = ?`
+      )
+      .get(activityId, orgId) as
+      | { id: string; projectId: string; name: string; unit: string; category: string }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Activity not found' });
+      return;
+    }
+
+    const b = req.body ?? {};
+    const projectId = b.projectId !== undefined ? String(b.projectId).trim() : existing.projectId;
+    const name = b.name !== undefined ? String(b.name).trim() : existing.name;
+    const unit = b.unit !== undefined ? String(b.unit).trim() || 'Count' : existing.unit;
+    const rawCategory = b.category !== undefined ? String(b.category) : existing.category;
+    const category = ['INPUT', 'ACTIVITY', 'OUTPUT', 'OUTCOME', 'IMPACT'].includes(rawCategory)
+      ? rawCategory
+      : existing.category;
+
+    if (!projectId || name.length < 2) {
+      res.status(400).json({ error: 'Project and activity name (min 2 chars) are required' });
+      return;
+    }
+
+    if (
+      !db
+        .prepare(`SELECT id FROM projects WHERE id = ? AND organization_id = ?`)
+        .get(projectId, orgId)
+    ) {
+      res.status(404).json({ error: 'Selected project not found' });
+      return;
+    }
+
+    db.prepare(
+      `UPDATE activities
+       SET project_id = ?, name = ?, unit = ?, category = ?
+       WHERE id = ? AND organization_id = ?`
+    ).run(projectId, name, unit, category, activityId, orgId);
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'ACTIVITY_UPDATED', 'ACTIVITY', ?, ?, ?)`
+    ).run(
+      uid('aud'),
+      orgId,
+      req.authUser!.id,
+      activityId,
+      JSON.stringify({ projectId, name, unit, category }),
+      new Date().toISOString()
+    );
+
+    res.json({ ok: true, id: activityId, projectId, name, unit, category });
+  }
+);
+
+apiRouter.delete(
+  '/activities/:id',
+  requireRole(LEADERSHIP_ROLES),
+  (req: AuthedRequest, res) => {
+    const orgId = req.authUser?.organizationId;
+    const activityId = String(req.params.id ?? '').trim();
+    if (!orgId || !activityId) {
+      res.status(400).json({ error: 'Invalid activity identifier' });
+      return;
+    }
+
+    const existing = db
+      .prepare(`SELECT id, project_id AS projectId, name FROM activities WHERE id = ? AND organization_id = ?`)
+      .get(activityId, orgId) as { id: string; projectId: string; name: string } | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Activity not found' });
+      return;
+    }
+
+    const result = db
+      .prepare(`DELETE FROM activities WHERE id = ? AND organization_id = ?`)
+      .run(activityId, orgId);
+
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Activity not found' });
+      return;
+    }
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'ACTIVITY_DELETED', 'ACTIVITY', ?, ?, ?)`
+    ).run(
+      uid('aud'),
+      orgId,
+      req.authUser!.id,
+      activityId,
+      JSON.stringify({ projectId: existing.projectId, name: existing.name }),
+      new Date().toISOString()
+    );
+
+    res.json({ ok: true, id: activityId });
+  }
+);
+
 apiRouter.get('/targets', requireAuth, (req: AuthedRequest, res) => {
   const user = req.authUser!;
   if (!user.organizationId) {
@@ -1199,6 +1645,7 @@ apiRouter.get('/targets', requireAuth, (req: AuthedRequest, res) => {
       activityName: r.activity_name ? String(r.activity_name) : null,
       villageId: r.village_id ? String(r.village_id) : null,
       villageName: r.village_name ? String(r.village_name) : null,
+      geoLevel: r.geo_level ? String(r.geo_level) : 'VILLAGE',
       level: String(r.level),
       title: String(r.title),
       unit: String(r.unit),
@@ -1225,16 +1672,41 @@ apiRouter.post(
       return;
     }
 
+    if (
+      !db
+        .prepare(`SELECT id FROM projects WHERE id = ? AND organization_id = ?`)
+        .get(projectId, orgId)
+    ) {
+      res.status(404).json({ error: 'Selected project not found' });
+      return;
+    }
+
+    const periodStart = String(b.periodStart || '2026-01-01').trim();
+    const periodEnd = String(b.periodEnd || '2026-12-31').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(periodStart) || !/^\d{4}-\d{2}-\d{2}$/.test(periodEnd)) {
+      res.status(400).json({ error: 'Valid Period From and Period To dates (YYYY-MM-DD) are required' });
+      return;
+    }
+    if (periodEnd < periodStart) {
+      res.status(400).json({ error: 'Period To date must be on or after Period From date' });
+      return;
+    }
+
+    const geoLevel = ['VILLAGE', 'TALUKA', 'DISTRICT', 'STATE'].includes(String(b.geoLevel ?? ''))
+      ? String(b.geoLevel)
+      : 'VILLAGE';
+
     const id = uid('tgt');
     db.prepare(
-      `INSERT INTO targets (id, organization_id, project_id, activity_id, village_id, level, title, unit, target_quantity, target_beneficiaries, period_start, period_end)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO targets (id, organization_id, project_id, activity_id, village_id, geo_level, level, title, unit, target_quantity, target_beneficiaries, period_start, period_end)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       orgId,
       projectId,
       b.activityId ? String(b.activityId) : null,
       b.villageId ? String(b.villageId) : null,
+      geoLevel,
       ['INPUT', 'ACTIVITY', 'OUTPUT', 'OUTCOME', 'IMPACT'].includes(String(b.level))
         ? String(b.level)
         : 'OUTPUT',
@@ -1242,11 +1714,169 @@ apiRouter.post(
       String(b.unit ?? 'Count').trim(),
       Number(b.targetQuantity ?? 0) || 0,
       Number(b.targetBeneficiaries ?? 0) || 0,
-      String(b.periodStart || '2026-01-01'),
-      String(b.periodEnd || '2026-12-31')
+      periodStart,
+      periodEnd
     );
 
-    res.status(201).json({ id, title });
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'TARGET_CREATED', 'TARGET', ?, ?, ?)`
+    ).run(
+      uid('aud'),
+      orgId,
+      req.authUser!.id,
+      id,
+      JSON.stringify({ projectId, title, geoLevel, periodStart, periodEnd }),
+      new Date().toISOString()
+    );
+
+    res.status(201).json({ id, title, geoLevel, periodStart, periodEnd });
+  }
+);
+
+apiRouter.patch(
+  '/targets/:id',
+  requireRole(LEADERSHIP_ROLES),
+  (req: AuthedRequest, res) => {
+    const orgId = req.authUser?.organizationId;
+    const targetId = String(req.params.id ?? '').trim();
+    if (!orgId || !targetId) {
+      res.status(400).json({ error: 'Invalid target identifier' });
+      return;
+    }
+
+    const existing = db
+      .prepare(
+        `SELECT id, project_id AS projectId, activity_id AS activityId, village_id AS villageId,
+                geo_level AS geoLevel, level, title, unit,
+                target_quantity AS targetQuantity, target_beneficiaries AS targetBeneficiaries,
+                period_start AS periodStart, period_end AS periodEnd
+         FROM targets WHERE id = ? AND organization_id = ?`
+      )
+      .get(targetId, orgId) as
+      | {
+          id: string;
+          projectId: string;
+          activityId: string | null;
+          villageId: string | null;
+          geoLevel: string;
+          level: string;
+          title: string;
+          unit: string;
+          targetQuantity: number;
+          targetBeneficiaries: number;
+          periodStart: string;
+          periodEnd: string;
+        }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Indicator target not found' });
+      return;
+    }
+
+    const b = req.body ?? {};
+    const projectId = b.projectId !== undefined ? String(b.projectId).trim() : existing.projectId;
+    const activityId =
+      b.activityId !== undefined ? (String(b.activityId).trim() || null) : existing.activityId;
+    const villageId =
+      b.villageId !== undefined ? (String(b.villageId).trim() || null) : existing.villageId;
+    const geoLevel =
+      b.geoLevel !== undefined && ['VILLAGE', 'TALUKA', 'DISTRICT', 'STATE'].includes(String(b.geoLevel))
+        ? String(b.geoLevel)
+        : existing.geoLevel || 'VILLAGE';
+    const title = b.title !== undefined ? String(b.title).trim() : existing.title;
+    const unit = b.unit !== undefined ? String(b.unit).trim() || 'Count' : existing.unit;
+    const rawLevel = b.level !== undefined ? String(b.level) : existing.level;
+    const level = ['INPUT', 'ACTIVITY', 'OUTPUT', 'OUTCOME', 'IMPACT'].includes(rawLevel)
+      ? rawLevel
+      : existing.level;
+    const targetQuantity =
+      b.targetQuantity !== undefined ? Number(b.targetQuantity) : existing.targetQuantity;
+    const targetBeneficiaries =
+      b.targetBeneficiaries !== undefined
+        ? Number(b.targetBeneficiaries)
+        : existing.targetBeneficiaries;
+    const periodStart =
+      b.periodStart !== undefined ? String(b.periodStart).trim() : existing.periodStart;
+    const periodEnd =
+      b.periodEnd !== undefined ? String(b.periodEnd).trim() : existing.periodEnd;
+
+    if (!projectId || title.length < 2) {
+      res.status(400).json({ error: 'Project and target title (min 2 chars) are required' });
+      return;
+    }
+    if (
+      !Number.isFinite(targetQuantity) ||
+      targetQuantity < 0 ||
+      !Number.isFinite(targetBeneficiaries) ||
+      targetBeneficiaries < 0
+    ) {
+      res.status(400).json({ error: 'Target quantity and beneficiaries must be valid non-negative numbers' });
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(periodStart) || !/^\d{4}-\d{2}-\d{2}$/.test(periodEnd)) {
+      res.status(400).json({ error: 'Valid Period From and Period To dates (YYYY-MM-DD) are required' });
+      return;
+    }
+    if (periodEnd < periodStart) {
+      res.status(400).json({ error: 'Period To date must be on or after Period From date' });
+      return;
+    }
+
+    if (
+      !db
+        .prepare(`SELECT id FROM projects WHERE id = ? AND organization_id = ?`)
+        .get(projectId, orgId)
+    ) {
+      res.status(404).json({ error: 'Selected project not found' });
+      return;
+    }
+
+    if (
+      activityId &&
+      !db
+        .prepare(`SELECT id FROM activities WHERE id = ? AND project_id = ? AND organization_id = ?`)
+        .get(activityId, projectId, orgId)
+    ) {
+      res.status(400).json({ error: 'Selected activity does not belong to the chosen project' });
+      return;
+    }
+
+    db.prepare(
+      `UPDATE targets
+       SET project_id = ?, activity_id = ?, village_id = ?, geo_level = ?, level = ?, title = ?, unit = ?,
+           target_quantity = ?, target_beneficiaries = ?, period_start = ?, period_end = ?
+       WHERE id = ? AND organization_id = ?`
+    ).run(
+      projectId,
+      activityId,
+      villageId,
+      geoLevel,
+      level,
+      title,
+      unit,
+      targetQuantity,
+      targetBeneficiaries,
+      periodStart,
+      periodEnd,
+      targetId,
+      orgId
+    );
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'TARGET_UPDATED', 'TARGET', ?, ?, ?)`
+    ).run(
+      uid('aud'),
+      orgId,
+      req.authUser!.id,
+      targetId,
+      JSON.stringify({ projectId, activityId, villageId, geoLevel, level, title, targetQuantity, targetBeneficiaries, periodStart, periodEnd }),
+      new Date().toISOString()
+    );
+
+    res.json({ ok: true, id: targetId });
   }
 );
 
@@ -1981,10 +2611,15 @@ apiRouter.get('/finance', requireFinanceAccess, (req: AuthedRequest, res) => {
 
   const rows = db
     .prepare(
-      `SELECT f.*, p.name AS project_name, p.code AS project_code, a.name AS activity_name, u.full_name AS recorded_by_name
+      `SELECT f.*, p.name AS project_name, p.code AS project_code, a.name AS activity_name,
+              u.full_name AS recorded_by_name, g.name AS grant_name, v.name AS village_name,
+              ap.full_name AS approved_by_name
        FROM financial_transactions f
        JOIN projects p ON p.id = f.project_id
        LEFT JOIN activities a ON a.id = f.activity_id
+       LEFT JOIN grants g ON g.id = f.grant_id
+       LEFT JOIN villages v ON v.id = f.village_id
+       LEFT JOIN users ap ON ap.id = f.approved_by_id
        JOIN users u ON u.id = f.recorded_by_id
        WHERE f.organization_id = ?
        ORDER BY f.transaction_date DESC`
@@ -2000,6 +2635,17 @@ apiRouter.get('/finance', requireFinanceAccess, (req: AuthedRequest, res) => {
       projectName: `${r.project_code} — ${r.project_name}`,
       activityId: r.activity_id ? String(r.activity_id) : null,
       activityName: r.activity_name ? String(r.activity_name) : null,
+      grantId: r.grant_id ? String(r.grant_id) : null,
+      grantName: r.grant_name ? String(r.grant_name) : null,
+      budgetHead: r.budget_head ? String(r.budget_head) : String(r.category),
+      fundType: r.fund_type ? String(r.fund_type) : 'RESTRICTED',
+      villageId: r.village_id ? String(r.village_id) : null,
+      villageName: r.village_name ? String(r.village_name) : null,
+      districtId: r.district_id ? String(r.district_id) : null,
+      paymentMode: r.payment_mode ? String(r.payment_mode) : null,
+      receiptUrl: r.receipt_url ? String(r.receipt_url) : null,
+      approvedById: r.approved_by_id ? String(r.approved_by_id) : null,
+      approvedByName: r.approved_by_name ? String(r.approved_by_name) : null,
       type: String(r.type),
       category: String(r.category),
       amount: Number(r.amount),
@@ -2570,4 +3216,11 @@ Provide:
       : `AI report generation failed: ${rawMsg}`;
     res.status(502).json({ error: friendlyMsg });
   }
+});
+
+// Register Module 1–4 Dynamic Schema, Grants, Auto-Analytics & Reports Hub routes
+registerDynamicModuleRoutes(apiRouter, {
+  requireAuth,
+  requireRole,
+  requireFinanceAccess,
 });

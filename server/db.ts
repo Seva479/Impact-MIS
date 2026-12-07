@@ -33,6 +33,8 @@ db.exec(`
     postal_code TEXT,
     status TEXT NOT NULL DEFAULT 'ACTIVE',
     subscription_tier TEXT NOT NULL DEFAULT 'STANDARD',
+    logo_url TEXT,
+    photo_url TEXT,
     created_at TEXT NOT NULL
   );
 
@@ -256,7 +258,101 @@ db.exec(`
     details_json TEXT,
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS daily_activity_entries (
+    id TEXT PRIMARY KEY,
+    client_entry_id TEXT,
+    organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    entry_mode TEXT NOT NULL DEFAULT 'DAILY',
+    target_id TEXT NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    activity_id TEXT REFERENCES activities(id) ON DELETE SET NULL,
+    geo_level TEXT NOT NULL DEFAULT 'VILLAGE',
+    district_id TEXT REFERENCES districts(id) ON DELETE SET NULL,
+    taluka_id TEXT REFERENCES talukas(id) ON DELETE SET NULL,
+    village_id TEXT REFERENCES villages(id) ON DELETE SET NULL,
+    activity_date TEXT NOT NULL,
+    target_qty REAL NOT NULL DEFAULT 0,
+    achieved_qty REAL NOT NULL DEFAULT 0,
+    target_beneficiaries INTEGER NOT NULL DEFAULT 0,
+    beneficiaries_count INTEGER NOT NULL DEFAULT 0,
+    exceeded_target_warning INTEGER NOT NULL DEFAULT 0,
+    remarks TEXT,
+    gps_lat REAL,
+    gps_lng REAL,
+    photo_url TEXT,
+    submitted_by_id TEXT NOT NULL REFERENCES users(id),
+    status TEXT NOT NULL DEFAULT 'SUBMITTED',
+    reviewed_by_id TEXT REFERENCES users(id),
+    reviewed_at TEXT,
+    review_notes TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(organization_id, client_entry_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS grants (
+    id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    donor_name TEXT NOT NULL,
+    budget_head TEXT NOT NULL,
+    fund_type TEXT NOT NULL DEFAULT 'RESTRICTED',
+    sanctioned_amount REAL NOT NULL DEFAULT 0,
+    period_start TEXT NOT NULL,
+    period_end TEXT NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    district_id TEXT REFERENCES districts(id) ON DELETE SET NULL,
+    village_id TEXT REFERENCES villages(id) ON DELETE SET NULL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    created_by_id TEXT NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS scheduled_reports (
+    id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    report_key TEXT NOT NULL,
+    report_title TEXT NOT NULL,
+    frequency TEXT NOT NULL DEFAULT 'WEEKLY',
+    recipients_json TEXT NOT NULL,
+    format TEXT NOT NULL DEFAULT 'EXCEL',
+    filters_json TEXT NOT NULL DEFAULT '{}',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_by_id TEXT NOT NULL REFERENCES users(id),
+    next_run_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
 `);
+
+// Idempotent migrations for pre-existing databases
+(function ensureExtendedColumns() {
+  const orgCols = new Set(
+    (db.prepare(`PRAGMA table_info(organizations)`).all() as { name: string }[]).map((c) => c.name)
+  );
+  if (!orgCols.has('logo_url')) db.exec(`ALTER TABLE organizations ADD COLUMN logo_url TEXT`);
+  if (!orgCols.has('photo_url')) db.exec(`ALTER TABLE organizations ADD COLUMN photo_url TEXT`);
+
+  const targetCols = new Set(
+    (db.prepare(`PRAGMA table_info(targets)`).all() as { name: string }[]).map((c) => c.name)
+  );
+  if (!targetCols.has('geo_level')) {
+    db.exec(`ALTER TABLE targets ADD COLUMN geo_level TEXT NOT NULL DEFAULT 'VILLAGE'`);
+  }
+
+  const finCols = new Set(
+    (db.prepare(`PRAGMA table_info(financial_transactions)`).all() as { name: string }[]).map((c) => c.name)
+  );
+  if (!finCols.has('grant_id')) db.exec(`ALTER TABLE financial_transactions ADD COLUMN grant_id TEXT`);
+  if (!finCols.has('budget_head')) db.exec(`ALTER TABLE financial_transactions ADD COLUMN budget_head TEXT`);
+  if (!finCols.has('fund_type')) {
+    db.exec(`ALTER TABLE financial_transactions ADD COLUMN fund_type TEXT NOT NULL DEFAULT 'RESTRICTED'`);
+  }
+  if (!finCols.has('village_id')) db.exec(`ALTER TABLE financial_transactions ADD COLUMN village_id TEXT`);
+  if (!finCols.has('district_id')) db.exec(`ALTER TABLE financial_transactions ADD COLUMN district_id TEXT`);
+  if (!finCols.has('payment_mode')) db.exec(`ALTER TABLE financial_transactions ADD COLUMN payment_mode TEXT`);
+  if (!finCols.has('receipt_url')) db.exec(`ALTER TABLE financial_transactions ADD COLUMN receipt_url TEXT`);
+  if (!finCols.has('approved_by_id')) db.exec(`ALTER TABLE financial_transactions ADD COLUMN approved_by_id TEXT`);
+})();
 
 export function uid(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().slice(0, 12)}`;
@@ -265,7 +361,8 @@ export function uid(prefix: string): string {
 export function loadActiveUserById(userId: string): AuthUser | null {
   const row = db
     .prepare(
-      `SELECT u.*, o.name AS org_name, o.slug AS org_slug, o.status AS org_status
+      `SELECT u.*, o.name AS org_name, o.slug AS org_slug, o.status AS org_status,
+              o.logo_url AS org_logo_url, o.photo_url AS org_photo_url
        FROM users u
        LEFT JOIN organizations o ON o.id = u.organization_id
        WHERE u.id = ? AND u.is_active = 1`
@@ -285,6 +382,8 @@ export function loadActiveUserById(userId: string): AuthUser | null {
     organizationId: row.organization_id ? String(row.organization_id) : null,
     organizationName: row.org_name ? String(row.org_name) : null,
     organizationSlug: row.org_slug ? String(row.org_slug) : null,
+    organizationLogoUrl: row.org_logo_url ? String(row.org_logo_url) : null,
+    organizationPhotoUrl: row.org_photo_url ? String(row.org_photo_url) : null,
     isReportingOfficer: Boolean(row.is_reporting_officer),
     reportingToId: row.reporting_to_id ? String(row.reporting_to_id) : null,
   };
@@ -402,7 +501,10 @@ export function seedDatabaseIfEmpty(): void {
   const existing = db
     .prepare(`SELECT COUNT(*) AS cnt FROM organizations`)
     .get() as { cnt: number };
-  if (existing.cnt > 0) return;
+  if (existing.cnt > 0) {
+    ensureDynamicModuleSeedData();
+    return;
+  }
 
   const now = new Date().toISOString();
   const demoPass = hashPassword('DemoPass@2026');
@@ -597,4 +699,219 @@ export function seedDatabaseIfEmpty(): void {
   db.prepare(`INSERT INTO talukas (id, organization_id, district_id, name) VALUES (?, ?, ?, ?)`).run('tal_hinganghat', 'org_vidarbha', 'dist_wardha', 'Hinganghat');
   insVillage.run('vil_wadner', 'org_vidarbha', 'dist_wardha', 'tal_hinganghat', 'Wadner', 20.4712, 78.7911, 2100, 440);
   insProj.run('prj_v_pond', 'org_vidarbha', 'VJS-2026', 'Farm Pond Revival Mission', 'Micro-irrigation ponds for cotton & pulse farmers.', 'Agriculture & Water', 'Vidarbha CSR Collective', '2026-02-01', '2026-12-31', 1900000, 'usr_sunita', now);
+
+  ensureDynamicModuleSeedData();
+}
+
+export function ensureDynamicModuleSeedData(): void {
+  const hasSahyadri = db
+    .prepare(`SELECT id FROM organizations WHERE id = 'org_sahyadri'`)
+    .get();
+  if (!hasSahyadri) return;
+
+  const now = new Date().toISOString();
+
+  // 1. Seed Grants & link existing financial transactions if grants table is empty
+  const grantCount = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM grants WHERE organization_id = 'org_sahyadri'`)
+    .get() as { cnt: number };
+
+  if (grantCount.cnt === 0) {
+    const hasWash = db.prepare(`SELECT id FROM projects WHERE id = 'prj_wash'`).get();
+    const hasLiv = db.prepare(`SELECT id FROM projects WHERE id = 'prj_liv'`).get();
+    const hasVikram = db.prepare(`SELECT id FROM users WHERE id = 'usr_vikram'`).get();
+    const hasAsha = db.prepare(`SELECT id FROM users WHERE id = 'usr_asha'`).get();
+    const creator = hasVikram ? 'usr_vikram' : hasAsha ? 'usr_asha' : null;
+
+    if (creator && hasWash) {
+      const insGrant = db.prepare(
+        `INSERT INTO grants (id, organization_id, name, donor_name, budget_head, fund_type, sanctioned_amount, period_start, period_end, project_id, district_id, village_id, status, created_by_id, created_at)
+         VALUES (?, 'org_sahyadri', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`
+      );
+      insGrant.run(
+        'grt_wash_civil',
+        'Tata Water WASH Civil & Tap Grant 2026',
+        'Tata Water Foundation',
+        'Civil Works & Pipelines',
+        'RESTRICTED',
+        2600000,
+        '2026-01-01',
+        '2026-12-31',
+        'prj_wash',
+        'dist_pune',
+        'vil_velhe',
+        creator,
+        now
+      );
+      if (hasLiv) {
+        insGrant.run(
+          'grt_nabard_shg',
+          'NABARD Gram Sakhi Enterprise Grant',
+          'NABARD Rural Fund',
+          'SHG Equipment & Training',
+          'RESTRICTED',
+          1450000,
+          '2026-03-01',
+          '2027-02-28',
+          'prj_liv',
+          'dist_satara',
+          'vil_menavali',
+          creator,
+          now
+        );
+      }
+      insGrant.run(
+        'grt_core_ops',
+        'General Corpus & Field Operations Fund',
+        'Individual Philanthropy Corpus',
+        'Field Logistics & Governance',
+        'UNRESTRICTED',
+        850000,
+        '2026-01-01',
+        '2026-12-31',
+        'prj_wash',
+        'dist_pune',
+        null,
+        creator,
+        now
+      );
+
+      // Backfill existing seeded expenditures to link cleanly to the grants
+      db.prepare(
+        `UPDATE financial_transactions SET grant_id = 'grt_wash_civil', budget_head = 'Civil Works & Pipelines', fund_type = 'RESTRICTED', district_id = 'dist_pune', village_id = 'vil_velhe', payment_mode = 'NEFT_RTGS', status = 'PAID', approved_by_id = ? WHERE id IN ('fin_2', 'fin_3') AND grant_id IS NULL`
+      ).run(hasAsha ? 'usr_asha' : creator);
+      db.prepare(
+        `UPDATE financial_transactions SET grant_id = 'grt_nabard_shg', budget_head = 'SHG Equipment & Training', fund_type = 'RESTRICTED', district_id = 'dist_satara', village_id = 'vil_menavali', payment_mode = 'PFMS', status = 'APPROVED', approved_by_id = ? WHERE id = 'fin_5' AND grant_id IS NULL`
+      ).run(hasAsha ? 'usr_asha' : creator);
+    }
+  }
+
+  // 2. Seed Daily Activity Entries if table is empty
+  const actEntryCount = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM daily_activity_entries WHERE organization_id = 'org_sahyadri'`)
+    .get() as { cnt: number };
+
+  if (actEntryCount.cnt === 0) {
+    const hasTgt1 = db.prepare(`SELECT id FROM targets WHERE id = 'tgt_1'`).get();
+    const hasTgt2 = db.prepare(`SELECT id FROM targets WHERE id = 'tgt_2'`).get();
+    const hasTgt3 = db.prepare(`SELECT id FROM targets WHERE id = 'tgt_3'`).get();
+    const hasRahul = db.prepare(`SELECT id FROM users WHERE id = 'usr_rahul'`).get();
+    const hasMeera = db.prepare(`SELECT id FROM users WHERE id = 'usr_meera'`).get();
+    const hasRohit = db.prepare(`SELECT id FROM users WHERE id = 'usr_rohit'`).get();
+
+    const insDaily = db.prepare(
+      `INSERT INTO daily_activity_entries (id, client_entry_id, organization_id, entry_mode, target_id, project_id, activity_id, geo_level, district_id, taluka_id, village_id, activity_date, target_qty, achieved_qty, target_beneficiaries, beneficiaries_count, exceeded_target_warning, remarks, gps_lat, gps_lng, submitted_by_id, status, created_at)
+       VALUES (?, ?, 'org_sahyadri', ?, ?, ?, ?, 'VILLAGE', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
+    );
+
+    if (hasTgt1 && hasRahul) {
+      insDaily.run(
+        'dae_1',
+        'seed_dae_1',
+        'DAILY',
+        'tgt_1',
+        'prj_wash',
+        'act_tap',
+        'dist_pune',
+        'tal_velhe',
+        'vil_velhe',
+        '2026-10-12',
+        450,
+        42,
+        1800,
+        175,
+        'Completed Ward 1 household tap installations and pressure test.',
+        18.2945,
+        73.6352,
+        'usr_rahul',
+        'APPROVED',
+        '2026-10-12T15:30:00.000Z'
+      );
+      insDaily.run(
+        'dae_2',
+        'seed_dae_2',
+        'ACTIVITY',
+        'tgt_1',
+        'prj_wash',
+        'act_tap',
+        'dist_pune',
+        'tal_velhe',
+        'vil_velhe',
+        '2026-11-18',
+        450,
+        36,
+        1800,
+        148,
+        'Hygiene sensitization and tap valve commissioning in Velhe Budruk.',
+        18.2951,
+        73.6360,
+        'usr_rahul',
+        'SUBMITTED',
+        '2026-11-18T14:20:00.000Z'
+      );
+    }
+    if (hasTgt2 && hasMeera) {
+      insDaily.run(
+        'dae_3',
+        'seed_dae_3',
+        'ACTIVITY',
+        'tgt_2',
+        'prj_wash',
+        'act_checkdam',
+        'dist_pune',
+        'tal_velhe',
+        'vil_panshet',
+        '2026-11-02',
+        40,
+        14,
+        950,
+        320,
+        'Desilted 14 contour recharge trenches above Panshet catchment.',
+        18.3822,
+        73.6144,
+        'usr_meera',
+        'APPROVED',
+        '2026-11-02T16:10:00.000Z'
+      );
+    }
+    if (hasTgt3 && hasRohit) {
+      insDaily.run(
+        'dae_4',
+        'seed_dae_4',
+        'DAILY',
+        'tgt_3',
+        'prj_liv',
+        'act_shg',
+        'dist_satara',
+        'tal_wai',
+        'vil_menavali',
+        '2026-11-21',
+        300,
+        64,
+        300,
+        64,
+        'Enrolled 5 new women SHGs into millet processing enterprise cohort.',
+        17.9514,
+        73.8452,
+        'usr_rohit',
+        'APPROVED',
+        '2026-11-21T12:00:00.000Z'
+      );
+    }
+  }
+
+  // 3. Seed one sample Scheduled Report if empty
+  const schedCount = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM scheduled_reports WHERE organization_id = 'org_sahyadri'`)
+    .get() as { cnt: number };
+
+  if (schedCount.cnt === 0) {
+    const hasAsha = db.prepare(`SELECT id FROM users WHERE id = 'usr_asha'`).get();
+    if (hasAsha) {
+      db.prepare(
+        `INSERT INTO scheduled_reports (id, organization_id, report_key, report_title, frequency, recipients_json, format, filters_json, is_active, created_by_id, next_run_at, created_at)
+         VALUES ('sch_1', 'org_sahyadri', 'module1_activities', 'Weekly Projects & Targets Field Progress', 'WEEKLY', ?, 'EXCEL', '{}', 1, 'usr_asha', '2026-12-14T08:00:00.000Z', ?)`
+      ).run(JSON.stringify(['asha@sahyadri.org', 'rohit@sahyadri.org']), now);
+    }
+  }
 }

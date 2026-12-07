@@ -12,6 +12,8 @@ import {
   X,
   Eye,
   KeyRound,
+  Trash2,
+  AlertTriangle,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
 import type { AuthUser, Organization } from '../../types/mis';
@@ -37,6 +39,12 @@ export const SuperAdminView: React.FC<{
   const [showCreate, setShowCreate] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  // Permanent NGO deletion confirmation modal
+  const [deleteTargetOrg, setDeleteTargetOrg] = useState<Organization | null>(null);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deletingOrg, setDeletingOrg] = useState(false);
 
   // Staff View / Credential Management Modal for selected NGO Tenant
   const [selectedOrg, setSelectedOrg] = useState<Organization | null>(null);
@@ -186,6 +194,33 @@ export const SuperAdminView: React.FC<{
     await loadTenants();
   }
 
+  async function handlePermanentDeleteOrg(e: React.FormEvent) {
+    e.preventDefault();
+    if (!deleteTargetOrg) return;
+    if (deleteConfirmText.trim().toLowerCase() !== deleteTargetOrg.slug.toLowerCase()) return;
+
+    setDeletingOrg(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      await apiFetch(`/api/tenants/${encodeURIComponent(deleteTargetOrg.id)}`, {
+        method: 'DELETE',
+      });
+      const deletedName = deleteTargetOrg.name;
+      if (selectedOrg?.id === deleteTargetOrg.id) {
+        setSelectedOrg(null);
+      }
+      setDeleteTargetOrg(null);
+      setDeleteConfirmText('');
+      setSuccessMsg(`NGO "${deletedName}" and all its workspace data were permanently deleted.`);
+      await loadTenants();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to permanently delete NGO');
+    } finally {
+      setDeletingOrg(false);
+    }
+  }
+
   const filtered = organizations.filter((o) => {
     if (statusFilter !== 'ALL' && o.status !== statusFilter) return false;
     if (!search.trim()) return true;
@@ -309,6 +344,12 @@ export const SuperAdminView: React.FC<{
         </div>
       )}
 
+      {successMsg && (
+        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-sm font-medium text-emerald-900">
+          {successMsg}
+        </div>
+      )}
+
       <div className="overflow-x-auto rounded-2xl border border-emerald-100 bg-white shadow-sm">
         <table className="w-full text-left text-sm">
           <thead>
@@ -384,7 +425,7 @@ export const SuperAdminView: React.FC<{
                       >
                         {org.status === 'ACTIVE' ? (
                           <>
-                            <Ban className="h-3.5 w-3.5 text-red-600" />
+                            <Ban className="h-3.5 w-3.5 text-amber-600" />
                             Suspend
                           </>
                         ) : (
@@ -393,6 +434,19 @@ export const SuperAdminView: React.FC<{
                             Activate
                           </>
                         )}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Delete NGO ${org.name}`}
+                        onClick={() => {
+                          setDeleteTargetOrg(org);
+                          setDeleteConfirmText('');
+                          setError(null);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-xl border border-red-200 bg-red-50/70 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors whitespace-nowrap"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Delete
                       </button>
                     </div>
                   </td>
@@ -689,6 +743,95 @@ export const SuperAdminView: React.FC<{
               </div>
             </form>
           </div>
+        </div>
+      )}
+      {/* Permanent Delete NGO Tenant Confirmation Modal */}
+      {deleteTargetOrg && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-ngo-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-emerald-950/60 backdrop-blur-xs p-4"
+        >
+          <form
+            onSubmit={handlePermanentDeleteOrg}
+            className="w-full max-w-md rounded-2xl border border-emerald-100 bg-white p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-red-50 text-red-600">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div className="space-y-1">
+                <h2 id="delete-ngo-title" className="text-base font-bold text-emerald-950">
+                  Permanently Delete NGO?
+                </h2>
+                <p className="text-sm text-slate-600">
+                  You are about to permanently delete{' '}
+                  <span className="font-semibold text-emerald-950">{deleteTargetOrg.name}</span>.
+                  This action cannot be undone.
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-800 space-y-1">
+              <div className="font-bold">All workspace data will be permanently erased:</div>
+              <div>
+                • {deleteTargetOrg.userCount ?? 0} staff &amp; NGO Admin account(s)
+              </div>
+              <div>
+                • {deleteTargetOrg.projectCount ?? 0} project(s), activities, targets, forms, and villages
+              </div>
+              <div>
+                • {deleteTargetOrg.submissionCount ?? 0} field submission(s), finance transactions, and AI reports
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="confirm-org-slug" className="block text-xs font-semibold text-slate-700">
+                Type workspace slug{' '}
+                <span className="font-mono font-bold text-red-700">{deleteTargetOrg.slug}</span>{' '}
+                to confirm:
+              </label>
+              <input
+                id="confirm-org-slug"
+                autoFocus
+                required
+                value={deleteConfirmText}
+                onChange={(e) => setDeleteConfirmText(e.target.value)}
+                placeholder={deleteTargetOrg.slug}
+                className="w-full rounded-xl border border-red-200 bg-white px-3 py-2 text-sm font-mono text-emerald-950 focus:border-red-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={deletingOrg}
+                onClick={() => {
+                  setDeleteTargetOrg(null);
+                  setDeleteConfirmText('');
+                }}
+                className="rounded-xl border border-emerald-200 bg-white px-4 py-2 text-sm font-semibold text-emerald-900 hover:bg-emerald-50 disabled:opacity-60 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  deletingOrg ||
+                  deleteConfirmText.trim().toLowerCase() !== deleteTargetOrg.slug.toLowerCase()
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50 transition-colors"
+              >
+                {deletingOrg ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Trash2 className="h-4 w-4" />
+                )}
+                {deletingOrg ? 'Deleting...' : 'Permanently Delete NGO'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

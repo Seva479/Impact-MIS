@@ -71,6 +71,19 @@ export default defineConfig(() => {
         },
       }),
       {
+        name: 'disable-hmr-ws-client',
+        apply: 'serve',
+        transform(code: string, id: string) {
+          if (id.includes('vite/dist/client/client.mjs') || id.endsWith('@vite/client')) {
+            return code.replace(
+              /const transport = normalizeModuleRunnerTransport\(\(\(\) => \{[\s\S]*?\}\)\(\)\);/,
+              'const transport = normalizeModuleRunnerTransport({ async connect() {}, async disconnect() {}, send() {} });'
+            );
+          }
+          return null;
+        },
+      },
+      {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
         closeBundle(error?: Error): void {
@@ -92,7 +105,8 @@ export default defineConfig(() => {
       },
     },
     server: {
-      hmr: process.env.DISABLE_HMR !== 'true',
+      hmr: false,
+      ws: false as const,
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };

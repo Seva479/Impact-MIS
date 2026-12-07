@@ -49,7 +49,14 @@ export type SubmissionStatus =
   | 'REVISION_REQUESTED';
 
 export type TransactionType = 'INCOME' | 'FUND_GRANT' | 'EXPENDITURE';
-export type TransactionStatus = 'PENDING' | 'VERIFIED' | 'APPROVED' | 'REJECTED';
+export type TransactionStatus =
+  | 'DRAFT'
+  | 'SUBMITTED'
+  | 'PENDING'
+  | 'VERIFIED'
+  | 'APPROVED'
+  | 'PAID'
+  | 'REJECTED';
 
 export const FINANCE_ROLES: SystemRole[] = [
   'NGO_ADMIN',
@@ -70,6 +77,8 @@ export interface AuthUser {
   organizationId: string | null;
   organizationName: string | null;
   organizationSlug: string | null;
+  organizationLogoUrl?: string | null;
+  organizationPhotoUrl?: string | null;
   isReportingOfficer: boolean;
   reportingToId: string | null;
 }
@@ -165,6 +174,7 @@ export interface TargetItem {
   activityName?: string | null;
   villageId: string | null;
   villageName?: string | null;
+  geoLevel?: 'VILLAGE' | 'TALUKA' | 'DISTRICT' | 'STATE';
   level: IndicatorLevel;
   title: string;
   unit: string;
@@ -172,6 +182,64 @@ export interface TargetItem {
   targetBeneficiaries: number;
   periodStart: string;
   periodEnd: string;
+}
+
+export interface DailyActivityEntry {
+  id: string;
+  clientEntryId: string | null;
+  organizationId: string;
+  entryMode: 'DAILY' | 'ACTIVITY';
+  targetId: string;
+  targetTitle?: string;
+  targetUnit?: string;
+  projectId: string;
+  projectName?: string;
+  activityId: string | null;
+  activityName?: string | null;
+  geoLevel: 'VILLAGE' | 'TALUKA' | 'DISTRICT' | 'STATE';
+  districtId: string | null;
+  districtName?: string | null;
+  talukaId: string | null;
+  talukaName?: string | null;
+  villageId: string | null;
+  villageName?: string | null;
+  activityDate: string;
+  targetQty: number;
+  achievedQty: number;
+  targetBeneficiaries: number;
+  beneficiariesCount: number;
+  exceededTargetWarning: boolean;
+  remarks: string | null;
+  gpsLat: number | null;
+  gpsLng: number | null;
+  photoUrl: string | null;
+  submittedById: string;
+  submittedByName?: string;
+  status: 'SUBMITTED' | 'APPROVED' | 'REJECTED';
+  createdAt: string;
+}
+
+export interface GrantConfig {
+  id: string;
+  organizationId: string;
+  name: string;
+  donorName: string;
+  budgetHead: string;
+  fundType: 'RESTRICTED' | 'UNRESTRICTED';
+  sanctionedAmount: number;
+  utilizedAmount: number;
+  balanceAmount: number;
+  burnRatePct: number;
+  periodStart: string;
+  periodEnd: string;
+  projectId: string;
+  projectName?: string;
+  districtId: string | null;
+  districtName?: string | null;
+  villageId: string | null;
+  villageName?: string | null;
+  status: 'ACTIVE' | 'CLOSED';
+  createdAt: string;
 }
 
 export interface FormField {
@@ -256,6 +324,17 @@ export interface FinancialTransaction {
   projectName?: string;
   activityId: string | null;
   activityName?: string | null;
+  grantId?: string | null;
+  grantName?: string | null;
+  budgetHead?: string | null;
+  fundType?: 'RESTRICTED' | 'UNRESTRICTED';
+  villageId?: string | null;
+  villageName?: string | null;
+  districtId?: string | null;
+  paymentMode?: string | null;
+  receiptUrl?: string | null;
+  approvedById?: string | null;
+  approvedByName?: string | null;
   type: TransactionType;
   category: string;
   amount: number;
@@ -278,5 +357,20 @@ export interface AnalyticalReport {
   filtersJson: Record<string, string>;
   metricsSnapshotJson: Record<string, unknown>;
   aiInsightsMarkdown: string;
+  createdAt: string;
+}
+
+export interface ScheduledReport {
+  id: string;
+  organizationId: string;
+  reportKey: string;
+  reportTitle: string;
+  frequency: 'DAILY' | 'WEEKLY' | 'MONTHLY';
+  recipients: string[];
+  format: 'EXCEL' | 'CSV' | 'PDF';
+  filtersJson: Record<string, string>;
+  isActive: boolean;
+  createdByName?: string;
+  nextRunAt: string;
   createdAt: string;
 }

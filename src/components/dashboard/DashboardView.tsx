@@ -14,6 +14,7 @@ import {
 } from 'recharts';
 import {
   BarChart3,
+  Camera,
   CheckCircle2,
   ClipboardCheck,
   Filter,
@@ -27,7 +28,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
-import type { Activity, District, Project, Taluka, Village } from '../../types/mis';
+import type { Activity, AuthUser, District, Project, Taluka, Village } from '../../types/mis';
 import { VillageMap, type VillageMapPoint } from './VillageMap';
 
 interface DashboardData {
@@ -88,7 +89,10 @@ const GREEN_CHART_PALETTE = [
   '#65a30d', // lime-600
 ];
 
-export const DashboardView: React.FC = () => {
+export const DashboardView: React.FC<{
+  user?: AuthUser;
+  onOpenBranding?: () => void;
+}> = ({ user, onOpenBranding }) => {
   const [projects, setProjects] = useState<Project[]>([]);
   const [activities, setActivities] = useState<Activity[]>([]);
   const [districts, setDistricts] = useState<District[]>([]);
@@ -172,26 +176,62 @@ export const DashboardView: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* Executive Dark-Green Header Banner */}
-      <div className="rounded-2xl bg-emerald-950 px-6 py-5 text-white shadow-md shadow-emerald-950/10 flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1">
-          <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-emerald-300">
-            <TrendingUp className="h-3.5 w-3.5" />
-            Live Impact Intelligence
+      <div className="rounded-2xl bg-emerald-950 px-6 py-5 text-white shadow-md shadow-emerald-950/10 flex flex-wrap items-center justify-between gap-5">
+        <div className="flex items-center gap-4 min-w-0">
+          {user?.organizationLogoUrl && (
+            <div className="h-14 w-14 shrink-0 rounded-2xl bg-white p-1.5 shadow-md ring-1 ring-emerald-400/40 overflow-hidden flex items-center justify-center">
+              <img
+                src={user.organizationLogoUrl}
+                alt={user.organizationName ?? 'NGO Logo'}
+                className="h-full w-full object-contain"
+              />
+            </div>
+          )}
+          <div className="space-y-1 min-w-0">
+            <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-emerald-300">
+              <TrendingUp className="h-3.5 w-3.5" />
+              {user?.organizationName ? `${user.organizationName} · Live Impact Intelligence` : 'Live Impact Intelligence'}
+            </div>
+            <h1 className="text-2xl font-bold tracking-tight text-white">
+              MIS Monitoring &amp; Impact Dashboard
+            </h1>
+            <p className="text-sm text-emerald-100/80">
+              Real-time indicators, target attainment, village geographic coverage, and linked form analytics.
+            </p>
           </div>
-          <h1 className="text-2xl font-bold tracking-tight text-white">
-            MIS Monitoring &amp; Impact Dashboard
-          </h1>
-          <p className="text-sm text-emerald-100/80">
-            Real-time indicators, target attainment, village geographic coverage, and linked form analytics.
-          </p>
         </div>
 
-        {data && !data.unrestricted && (
-          <div className="inline-flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-900/70 px-3.5 py-2 text-xs font-semibold text-emerald-100">
-            <Lock className="h-3.5 w-3.5 text-emerald-300" />
-            Scoped to Assigned Villages &amp; Projects
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-3">
+          {user?.organizationPhotoUrl && (
+            <div className="h-20 w-36 sm:h-24 sm:w-44 shrink-0 rounded-xl border border-emerald-400/35 bg-emerald-900/60 shadow-lg overflow-hidden">
+              <img
+                src={user.organizationPhotoUrl}
+                alt={`${user.organizationName ?? 'NGO'} Featured Photo`}
+                className="h-full w-full object-cover"
+              />
+            </div>
+          )}
+
+          {user?.role === 'NGO_ADMIN' && onOpenBranding && (
+            <button
+              type="button"
+              onClick={onOpenBranding}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/40 bg-emerald-900/70 px-3.5 py-2 text-xs font-semibold text-emerald-100 hover:bg-emerald-800 hover:text-white transition-colors whitespace-nowrap"
+            >
+              <Camera className="h-3.5 w-3.5 text-emerald-300" />
+              {user.organizationLogoUrl || user.organizationPhotoUrl
+                ? 'Update Logo / Photo'
+                : 'Upload Logo / Photo'}
+            </button>
+          )}
+
+          {data && !data.unrestricted && (
+            <div className="inline-flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-900/70 px-3.5 py-2 text-xs font-semibold text-emerald-100">
+              <Lock className="h-3.5 w-3.5 text-emerald-300" />
+              Scoped to Assigned Villages &amp; Projects
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Filter Bar */}

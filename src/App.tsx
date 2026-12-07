@@ -58,6 +58,7 @@ export default function App() {
     returnRoute: AppRoute;
   } | null>(null);
   const [activeRoute, setActiveRoute] = useState<AppRoute>('dashboard');
+  const [selectedReportKey, setSelectedReportKey] = useState<string>('module1_activities');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const { isOnline, simulatedOffline, setSimulatedOffline } = useOnlineStatus();
 
@@ -108,6 +109,11 @@ export default function App() {
     setActiveRoute(route);
   }
 
+  function handleOpenAutoReport(reportKey: string) {
+    setSelectedReportKey(reportKey);
+    navigateTo('reports');
+  }
+
   if (!user) {
     return <LoginView onAuthenticated={handleAuthenticated} />;
   }
@@ -153,12 +159,23 @@ export default function App() {
           >
             <Menu className="h-5 w-5" />
           </button>
-          <div className="text-center min-w-0 px-2">
-            <div className="truncate text-sm font-bold text-white">
-              {user.organizationName ?? 'ImpactMIS Global'}
-            </div>
-            <div className="truncate text-[11px] text-emerald-300">
-              {user.fullName} · {user.role.replaceAll('_', ' ')}
+          <div className="flex items-center justify-center gap-2 text-center min-w-0 px-2">
+            {user.organizationLogoUrl && (
+              <div className="h-8 w-8 shrink-0 rounded-lg bg-white p-0.5 overflow-hidden flex items-center justify-center">
+                <img
+                  src={user.organizationLogoUrl}
+                  alt={user.organizationName ?? 'NGO Logo'}
+                  className="h-full w-full object-contain"
+                />
+              </div>
+            )}
+            <div className="min-w-0">
+              <div className="truncate text-sm font-bold text-white">
+                {user.organizationName ?? 'ImpactMIS Global'}
+              </div>
+              <div className="truncate text-[11px] text-emerald-300">
+                {user.fullName} · {user.role.replaceAll('_', ' ')}
+              </div>
             </div>
           </div>
           <div className="w-10" />
@@ -168,7 +185,13 @@ export default function App() {
           {effectiveRoute === 'super-admin' && (
             <SuperAdminView onImpersonateStaff={handleStartImpersonation} />
           )}
-          {effectiveRoute === 'ngo-profile' && <NgoProfileView />}
+          {effectiveRoute === 'ngo-profile' && (
+            <NgoProfileView
+              onProfileUpdated={(patch) =>
+                setUser((prev) => (prev ? { ...prev, ...patch } : prev))
+              }
+            />
+          )}
           {effectiveRoute === 'staff' && (
             <StaffView
               currentUserId={user.id}
@@ -176,7 +199,9 @@ export default function App() {
             />
           )}
           {effectiveRoute === 'projects' && <ProjectsView user={user} />}
-          {effectiveRoute === 'forms' && <FormsView />}
+          {effectiveRoute === 'forms' && (
+            <FormsView onOpenAutoReport={handleOpenAutoReport} />
+          )}
           {effectiveRoute === 'field-collect' && (
             <FieldCollectView
               user={user}
@@ -186,9 +211,16 @@ export default function App() {
             />
           )}
           {effectiveRoute === 'approvals' && <ApprovalsView />}
-          {effectiveRoute === 'dashboard' && <DashboardView />}
+          {effectiveRoute === 'dashboard' && (
+            <DashboardView
+              user={user}
+              onOpenBranding={() => navigateTo('ngo-profile')}
+            />
+          )}
           {effectiveRoute === 'finance' && <FinanceView />}
-          {effectiveRoute === 'reports' && <ReportsView />}
+          {effectiveRoute === 'reports' && (
+            <ReportsView user={user} initialReportKey={selectedReportKey} />
+          )}
         </main>
 
         {/* Floating "Return to Admin" Bar during Staff View Impersonation */}

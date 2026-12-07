@@ -1,18 +1,38 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Legend,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {
   ArrowDown,
   ArrowUp,
   BarChart3,
+  CheckCircle2,
   Download,
+  FileBarChart2,
   FileSpreadsheet,
   GripVertical,
+  LayoutDashboard,
   Loader2,
+  MapPin,
   Plus,
   Trash2,
   Upload,
+  Users,
   X,
 } from 'lucide-react';
 import { apiFetch, fileToBase64, getAuthToken } from '../../lib/api';
+import { useI18n } from '../../lib/i18n';
+import type { AutoFormAnalytics } from '../../utils/dynamicEngine';
 import type {
   Activity,
   AggregationType,
@@ -24,6 +44,28 @@ import type {
   Project,
   WidgetType,
 } from '../../types/mis';
+
+const AUTO_CHART_COLORS = ['#047857', '#10b981', '#065f46', '#34d399', '#15803d', '#0f766e'];
+
+interface AutoDashboardPayload {
+  form: {
+    id: string;
+    title: string;
+    description: string | null;
+    projectName: string;
+    fields: FormField[];
+  };
+  analytics: AutoFormAnalytics;
+  submissions: {
+    id: string;
+    status: string;
+    beneficiaryCount: number;
+    villageName: string | null;
+    submittedByName: string;
+    collectedAt: string;
+    dataJson: Record<string, unknown>;
+  }[];
+}
 
 const FIELD_TYPES: { value: FieldType; label: string }[] = [
   { value: 'TEXT', label: 'Short Text' },
@@ -56,7 +98,10 @@ function slugKey(label: string, idx: number) {
   return s || `field_${idx + 1}`;
 }
 
-export const FormsView: React.FC = () => {
+export const FormsView: React.FC<{ onOpenAutoReport?: (reportKey: string) => void }> = ({
+  onOpenAutoReport,
+}) => {
+  const { t } = useI18n();
   const [forms, setForms] = useState<FormTemplate[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [activities, setActivities] = useState<Activity[]>([]);
@@ -66,6 +111,11 @@ export const FormsView: React.FC = () => {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [builderOpen, setBuilderOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  // Module 3: Auto-Generated Form Dashboard Modal
+  const [autoDashOpen, setAutoDashOpen] = useState(false);
+  const [autoDashLoading, setAutoDashLoading] = useState(false);
+  const [autoDashData, setAutoDashData] = useState<AutoDashboardPayload | null>(null);
 
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -94,6 +144,24 @@ export const FormsView: React.FC = () => {
     failedRows: number;
     errors: { rowNumber: number; message: string }[];
   } | null>(null);
+
+  async function openAutoDashboard(form: FormTemplate) {
+    setAutoDashOpen(true);
+    setAutoDashLoading(true);
+    setAutoDashData(null);
+    setError(null);
+    try {
+      const payload = await apiFetch<AutoDashboardPayload>(
+        `/api/forms/${encodeURIComponent(form.id)}/auto-analytics`
+      );
+      setAutoDashData(payload);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load auto-generated dashboard');
+      setAutoDashOpen(false);
+    } finally {
+      setAutoDashLoading(false);
+    }
+  }
 
   async function loadAll() {
     setLoading(true);
@@ -761,10 +829,28 @@ export const FormsView: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2 border-t border-emerald-50 pt-3">
                 <button
                   type="button"
-                  onClick={() => openEditBuilder(f)}
-                  className="rounded-xl border border-emerald-200 bg-emerald-50/50 px-3 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 whitespace-nowrap transition-colors"
+                  onClick={() => openAutoDashboard(f)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 whitespace-nowrap transition-colors"
                 >
-                  Edit Builder &amp; Widgets
+                  <LayoutDashboard className="h-3.5 w-3.5" />
+                  {t('forms.autoDashboard', 'Auto Dashboard')}
+                </button>
+                {onOpenAutoReport && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenAutoReport(`form:${f.id}`)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 whitespace-nowrap transition-colors"
+                  >
+                    <FileBarChart2 className="h-3.5 w-3.5" />
+                    {t('forms.autoReport', 'Auto Report')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => openEditBuilder(f)}
+                  className="rounded-xl border border-emerald-200 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 whitespace-nowrap transition-colors"
+                >
+                  Edit Builder
                 </button>
                 <button
                   type="button"
@@ -772,7 +858,7 @@ export const FormsView: React.FC = () => {
                   className="inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 whitespace-nowrap transition-colors"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  Excel Template
+                  Template
                 </button>
                 <button
                   type="button"
@@ -780,14 +866,296 @@ export const FormsView: React.FC = () => {
                     setBulkForm(f);
                     setBulkSummary(null);
                   }}
-                  className="inline-flex items-center gap-1 rounded-xl bg-emerald-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-900 whitespace-nowrap transition-colors"
+                  className="inline-flex items-center gap-1 rounded-xl border border-emerald-800 bg-emerald-950 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-900 whitespace-nowrap transition-colors"
                 >
                   <Upload className="h-3.5 w-3.5" />
-                  Bulk Upload Rows
+                  Bulk Upload
                 </button>
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {/* Module 3: Auto-Generated Form Dashboard Modal */}
+      {autoDashOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="auto-dash-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-emerald-950/60 p-4"
+        >
+          <div className="w-full max-w-5xl max-h-[90vh] overflow-y-auto rounded-2xl border border-emerald-100 bg-[#f6fbf8] shadow-2xl">
+            <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 border-b border-emerald-200 bg-emerald-950 px-6 py-4 text-white">
+              <div>
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
+                  Zero-Code Auto-Generated Form Dashboard
+                </div>
+                <h2 id="auto-dash-title" className="text-lg font-bold text-white">
+                  {autoDashData?.form.title ?? 'Loading Form Analytics...'}
+                </h2>
+                {autoDashData?.form.projectName && (
+                  <p className="text-xs text-emerald-200/90">{autoDashData.form.projectName}</p>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                {autoDashData && onOpenAutoReport && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const formId = autoDashData.form.id;
+                      setAutoDashOpen(false);
+                      onOpenAutoReport(`form:${formId}`);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-emerald-950 hover:bg-emerald-400 whitespace-nowrap transition-colors"
+                  >
+                    <FileBarChart2 className="h-3.5 w-3.5" />
+                    Open Full Report &amp; Export
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label="Close auto dashboard"
+                  onClick={() => setAutoDashOpen(false)}
+                  className="rounded-lg p-1.5 text-emerald-200 hover:bg-emerald-900 hover:text-white"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="p-6 space-y-6">
+              {autoDashLoading || !autoDashData ? (
+                <div className="flex items-center justify-center gap-2 py-16 text-sm text-emerald-800">
+                  <Loader2 className="h-5 w-5 animate-spin text-emerald-700" />
+                  Generating live charts from form schema &amp; submissions...
+                </div>
+              ) : (
+                <>
+                  {/* 4 Auto-Computed KPI Cards */}
+                  <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+                    <div className="rounded-2xl border border-emerald-100 bg-white p-4 shadow-xs">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
+                        <BarChart3 className="h-4 w-4 text-emerald-600" />
+                        Total Submissions
+                      </div>
+                      <div className="mt-2 text-2xl font-bold tabular-nums text-emerald-950">
+                        {autoDashData.analytics.totalSubmissions.toLocaleString('en-IN')}
+                      </div>
+                      <div className="mt-1 text-xs text-slate-500">
+                        {autoDashData.analytics.pendingCount} pending review
+                      </div>
+                    </div>
+
+                    <div className="rounded-2xl border border-emerald-100 bg-white p-4 shadow-xs">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
+                        <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                        Approved Records
+                      </div>
+                      <div className="mt-2 text-2xl font-bold tabular-nums text-emerald-700">
+                        {autoDashData.analytics.approvedCount.toLocaleString('en-IN')}
+                      </div>
+                      <div className="mt-1 text-xs text-slate-500">
+                        {autoDashData.analytics.totalSubmissions > 0
+                          ? `${Math.round(
+                              (autoDashData.analytics.approvedCount /
+                                autoDashData.analytics.totalSubmissions) *
+                                100
+                            )}% verification rate`
+                          : 'Awaiting submissions'}
+                      </div>
+                    </div>
+
+                    <div className="rounded-2xl border border-emerald-100 bg-white p-4 shadow-xs">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
+                        <Users className="h-4 w-4 text-emerald-600" />
+                        Total Beneficiaries
+                      </div>
+                      <div className="mt-2 text-2xl font-bold tabular-nums text-emerald-950">
+                        {autoDashData.analytics.totalBeneficiaries.toLocaleString('en-IN')}
+                      </div>
+                      <div className="mt-1 text-xs text-slate-500">
+                        Across {autoDashData.analytics.geographySeries.length} village(s)
+                      </div>
+                    </div>
+
+                    <div className="rounded-2xl border border-emerald-100 bg-white p-4 shadow-xs">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
+                        <MapPin className="h-4 w-4 text-emerald-600" />
+                        {autoDashData.analytics.primaryMetricLabel}
+                      </div>
+                      <div className="mt-2 text-2xl font-bold tabular-nums text-emerald-950">
+                        {autoDashData.analytics.primaryMetricSum.toLocaleString('en-IN')}
+                      </div>
+                      <div className="mt-1 text-xs text-slate-500">Auto-detected numeric sum</div>
+                    </div>
+                  </div>
+
+                  {/* Auto-Generated Charts Row */}
+                  <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+                    {/* Trend Chart */}
+                    <div className="rounded-2xl border border-emerald-100 bg-white p-5 shadow-xs space-y-3">
+                      <h3 className="text-sm font-bold text-emerald-950">
+                        Monthly Trend (Beneficiaries &amp; Count)
+                      </h3>
+                      {autoDashData.analytics.trendSeries.length === 0 ? (
+                        <div className="py-12 text-center text-xs text-slate-500">
+                          No time-series submissions yet.
+                        </div>
+                      ) : (
+                        <div className="h-56 w-full">
+                          <ResponsiveContainer width="100%" height="100%">
+                            <BarChart data={autoDashData.analytics.trendSeries}>
+                              <CartesianGrid strokeDasharray="3 3" stroke="#d1fae5" />
+                              <XAxis dataKey="month" tick={{ fontSize: 11, fill: '#064e3b' }} />
+                              <YAxis tick={{ fontSize: 11, fill: '#064e3b' }} width={40} />
+                              <Tooltip />
+                              <Legend wrapperStyle={{ fontSize: '11px' }} />
+                              <Bar
+                                dataKey="beneficiaries"
+                                name="Beneficiaries"
+                                fill="#047857"
+                                radius={[5, 5, 0, 0]}
+                                isAnimationActive={false}
+                              />
+                              <Bar
+                                dataKey="submissions"
+                                name="Submissions"
+                                fill="#34d399"
+                                radius={[5, 5, 0, 0]}
+                                isAnimationActive={false}
+                              />
+                            </BarChart>
+                          </ResponsiveContainer>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Geography Chart */}
+                    <div className="rounded-2xl border border-emerald-100 bg-white p-5 shadow-xs space-y-3">
+                      <h3 className="text-sm font-bold text-emerald-950">
+                        Geography Split by Village
+                      </h3>
+                      {autoDashData.analytics.geographySeries.length === 0 ? (
+                        <div className="py-12 text-center text-xs text-slate-500">
+                          No village-tagged records yet.
+                        </div>
+                      ) : (
+                        <div className="h-56 w-full">
+                          <ResponsiveContainer width="100%" height="100%">
+                            <BarChart
+                              data={autoDashData.analytics.geographySeries.slice(0, 8)}
+                              layout="vertical"
+                              margin={{ left: 10, right: 16 }}
+                            >
+                              <CartesianGrid strokeDasharray="3 3" stroke="#d1fae5" />
+                              <XAxis type="number" tick={{ fontSize: 11, fill: '#064e3b' }} />
+                              <YAxis
+                                type="category"
+                                dataKey="name"
+                                width={95}
+                                tick={{ fontSize: 11, fill: '#064e3b' }}
+                              />
+                              <Tooltip />
+                              <Bar
+                                dataKey="beneficiaries"
+                                name="Beneficiaries"
+                                fill="#059669"
+                                radius={[0, 5, 5, 0]}
+                                isAnimationActive={false}
+                              />
+                            </BarChart>
+                          </ResponsiveContainer>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Category / Beneficiary Split + Status Donut */}
+                  <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+                    <div className="rounded-2xl border border-emerald-100 bg-white p-5 shadow-xs space-y-3">
+                      <h3 className="text-sm font-bold text-emerald-950">
+                        {autoDashData.analytics.categoryBreakdown
+                          ? `Category Breakdown · ${autoDashData.analytics.categoryBreakdown.fieldLabel}`
+                          : 'Workflow Status Breakdown'}
+                      </h3>
+                      {(() => {
+                        const pieData =
+                          autoDashData.analytics.categoryBreakdown?.items ??
+                          autoDashData.analytics.statusSplit;
+                        if (pieData.length === 0) {
+                          return (
+                            <div className="py-12 text-center text-xs text-slate-500">
+                              No categorical responses recorded yet.
+                            </div>
+                          );
+                        }
+                        return (
+                          <div className="h-52 w-full">
+                            <ResponsiveContainer width="100%" height="100%">
+                              <PieChart>
+                                <Pie
+                                  data={pieData}
+                                  dataKey="value"
+                                  nameKey="name"
+                                  innerRadius={38}
+                                  outerRadius={68}
+                                  paddingAngle={2}
+                                  isAnimationActive={false}
+                                >
+                                  {pieData.map((_, i) => (
+                                    <Cell
+                                      key={i}
+                                      fill={AUTO_CHART_COLORS[i % AUTO_CHART_COLORS.length]}
+                                    />
+                                  ))}
+                                </Pie>
+                                <Tooltip />
+                                <Legend wrapperStyle={{ fontSize: '11px' }} />
+                              </PieChart>
+                            </ResponsiveContainer>
+                          </div>
+                        );
+                      })()}
+                    </div>
+
+                    {/* Recent Submissions Snapshot */}
+                    <div className="rounded-2xl border border-emerald-100 bg-white p-5 shadow-xs space-y-3">
+                      <h3 className="text-sm font-bold text-emerald-950">
+                        Recent Field Submissions ({autoDashData.submissions.length})
+                      </h3>
+                      <div className="max-h-52 overflow-y-auto divide-y divide-emerald-50 text-xs">
+                        {autoDashData.submissions.length === 0 ? (
+                          <p className="py-10 text-center text-slate-500">
+                            No submissions yet for this form.
+                          </p>
+                        ) : (
+                          autoDashData.submissions.slice(0, 8).map((s) => (
+                            <div
+                              key={s.id}
+                              className="flex items-center justify-between gap-2 py-2.5"
+                            >
+                              <div>
+                                <div className="font-semibold text-emerald-950">
+                                  {s.villageName ?? 'General Area'} · {s.submittedByName}
+                                </div>
+                                <div className="text-slate-500">
+                                  {s.collectedAt.slice(0, 10)} · {s.status}
+                                </div>
+                              </div>
+                              <div className="font-bold tabular-nums text-emerald-700 whitespace-nowrap">
+                                {s.beneficiaryCount.toLocaleString('en-IN')} ben.
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
         </div>
       )}
 

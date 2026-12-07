@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FolderPlus, Loader2, Lock, MapPin, Plus, Target } from 'lucide-react';
+import { AlertTriangle, FolderPlus, Loader2, Lock, MapPin, Pencil, Plus, Target, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
 import {
   LEADERSHIP_ROLES,
@@ -27,6 +27,36 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const [tab, setTab] = useState<'projects' | 'targets' | 'geography'>('projects');
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [updatingActivity, setUpdatingActivity] = useState(false);
+  const [updatingTarget, setUpdatingTarget] = useState(false);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<{
+    type: 'project' | 'activity';
+    id: string;
+    label: string;
+  } | null>(null);
+  const [editingActivity, setEditingActivity] = useState<{
+    id: string;
+    projectId: string;
+    name: string;
+    unit: string;
+    category: IndicatorLevel;
+  } | null>(null);
+  const [editingTarget, setEditingTarget] = useState<{
+    id: string;
+    projectId: string;
+    activityId: string;
+    villageId: string;
+    geoLevel: 'VILLAGE' | 'TALUKA' | 'DISTRICT' | 'STATE';
+    level: IndicatorLevel;
+    title: string;
+    unit: string;
+    targetQuantity: string;
+    targetBeneficiaries: string;
+    periodStart: string;
+    periodEnd: string;
+  } | null>(null);
 
   const [projForm, setProjForm] = useState({
     code: '',
@@ -50,6 +80,7 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
     projectId: '',
     activityId: '',
     villageId: '',
+    geoLevel: 'VILLAGE' as 'VILLAGE' | 'TALUKA' | 'DISTRICT' | 'STATE',
     level: 'OUTPUT' as IndicatorLevel,
     title: '',
     unit: 'Beneficiaries',
@@ -159,8 +190,13 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   async function handleCreateTarget(e: React.FormEvent) {
     e.preventDefault();
+    if (tgtForm.periodStart && tgtForm.periodEnd && tgtForm.periodEnd < tgtForm.periodStart) {
+      setError('Target "Period To" date must be on or after "Period From" date.');
+      return;
+    }
     setSaving(true);
     setError(null);
+    setSuccessMsg(null);
     try {
       await apiFetch('/api/targets', {
         method: 'POST',
@@ -172,10 +208,12 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
           targetBeneficiaries: Number(tgtForm.targetBeneficiaries || 0),
         }),
       });
+      const createdTitle = tgtForm.title.trim();
       setTgtForm({
         projectId: '',
         activityId: '',
         villageId: '',
+        geoLevel: 'VILLAGE',
         level: 'OUTPUT',
         title: '',
         unit: 'Beneficiaries',
@@ -184,6 +222,7 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
         periodStart: '2026-01-01',
         periodEnd: '2026-12-31',
       });
+      setSuccessMsg(`Indicator target "${createdTitle}" saved & live-synced to Field Default Form.`);
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create target');
@@ -213,6 +252,117 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
     }
   }
 
+  async function handleConfirmDelete() {
+    if (!confirmDelete) return;
+    setDeleting(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const endpoint =
+        confirmDelete.type === 'project'
+          ? `/api/projects/${encodeURIComponent(confirmDelete.id)}`
+          : `/api/activities/${encodeURIComponent(confirmDelete.id)}`;
+
+      await apiFetch(endpoint, { method: 'DELETE' });
+
+      if (confirmDelete.type === 'project') {
+        if (actForm.projectId === confirmDelete.id) {
+          setActForm((prev) => ({ ...prev, projectId: '' }));
+        }
+        if (tgtForm.projectId === confirmDelete.id) {
+          setTgtForm((prev) => ({ ...prev, projectId: '', activityId: '' }));
+        }
+        setSuccessMsg(`Project "${confirmDelete.label}" deleted successfully.`);
+      } else {
+        if (tgtForm.activityId === confirmDelete.id) {
+          setTgtForm((prev) => ({ ...prev, activityId: '' }));
+        }
+        setSuccessMsg(`Activity "${confirmDelete.label}" deleted successfully.`);
+      }
+
+      setConfirmDelete(null);
+      await loadAll();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : `Failed to delete ${confirmDelete.type}`
+      );
+      setConfirmDelete(null);
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  async function handleUpdateActivity(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingActivity) return;
+    setUpdatingActivity(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      await apiFetch(`/api/activities/${encodeURIComponent(editingActivity.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          projectId: editingActivity.projectId,
+          name: editingActivity.name,
+          unit: editingActivity.unit,
+          category: editingActivity.category,
+        }),
+      });
+      const updatedName = editingActivity.name.trim();
+      setEditingActivity(null);
+      setSuccessMsg(`Activity "${updatedName}" updated successfully.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update activity');
+    } finally {
+      setUpdatingActivity(false);
+    }
+  }
+
+  async function handleUpdateTarget(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingTarget) return;
+    if (
+      editingTarget.periodStart &&
+      editingTarget.periodEnd &&
+      editingTarget.periodEnd < editingTarget.periodStart
+    ) {
+      setError('Target "Period To" date must be on or after "Period From" date.');
+      return;
+    }
+    setUpdatingTarget(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      await apiFetch(`/api/targets/${encodeURIComponent(editingTarget.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          projectId: editingTarget.projectId,
+          activityId: editingTarget.activityId || null,
+          villageId: editingTarget.villageId || null,
+          geoLevel: editingTarget.geoLevel,
+          level: editingTarget.level,
+          title: editingTarget.title,
+          unit: editingTarget.unit,
+          targetQuantity: Number(editingTarget.targetQuantity || 0),
+          targetBeneficiaries: Number(editingTarget.targetBeneficiaries || 0),
+          periodStart: editingTarget.periodStart,
+          periodEnd: editingTarget.periodEnd,
+        }),
+      });
+      const updatedTitle = editingTarget.title.trim();
+      setEditingTarget(null);
+      setSuccessMsg(`Indicator target "${updatedTitle}" updated & live-synced to Field Default Form.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update indicator target');
+    } finally {
+      setUpdatingTarget(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <div className="rounded-2xl bg-emerald-950 px-6 py-5 text-white shadow-sm">
@@ -238,6 +388,12 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
       {error && (
         <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">
           {error}
+        </div>
+      )}
+
+      {successMsg && (
+        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm font-medium text-emerald-900">
+          {successMsg}
         </div>
       )}
 
@@ -393,18 +549,19 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                   <th className="px-4 py-3 font-semibold">Period</th>
                   <th className="px-4 py-3 font-semibold text-right">Budget (INR)</th>
                   <th className="px-4 py-3 font-semibold">Status</th>
+                  {canEdit && <th className="px-4 py-3 font-semibold text-right">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {projects.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                    <td colSpan={canEdit ? 7 : 6} className="px-4 py-6 text-center text-slate-500">
                       No projects assigned to your account.
                     </td>
                   </tr>
                 ) : (
                   projects.map((p) => (
-                    <tr key={p.id}>
+                    <tr key={p.id} className="hover:bg-emerald-50/30 transition-colors">
                       <td className="px-4 py-3 font-mono text-xs font-semibold text-teal-800">
                         {p.code}
                       </td>
@@ -419,6 +576,25 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                         {p.totalBudget.toLocaleString('en-IN')}
                       </td>
                       <td className="px-4 py-3 text-xs font-medium text-emerald-700">{p.status}</td>
+                      {canEdit && (
+                        <td className="px-4 py-3 text-right">
+                          <button
+                            type="button"
+                            aria-label={`Delete project ${p.name}`}
+                            onClick={() =>
+                              setConfirmDelete({
+                                type: 'project',
+                                id: p.id,
+                                label: `${p.code} — ${p.name}`,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Delete
+                          </button>
+                        </td>
+                      )}
                     </tr>
                   ))
                 )}
@@ -432,14 +608,60 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
             </div>
             <table className="w-full text-left text-sm">
               <tbody className="divide-y divide-emerald-50">
-                {activities.map((a) => (
-                  <tr key={a.id}>
-                    <td className="px-4 py-2.5 font-medium text-emerald-950">{a.name}</td>
-                    <td className="px-4 py-2.5 text-xs text-slate-600">{a.projectName}</td>
-                    <td className="px-4 py-2.5 text-xs text-slate-600">Unit: {a.unit}</td>
-                    <td className="px-4 py-2.5 text-xs font-semibold text-emerald-700">{a.category}</td>
+                {activities.length === 0 ? (
+                  <tr>
+                    <td colSpan={canEdit ? 5 : 4} className="px-4 py-6 text-center text-slate-500">
+                      No project activities configured yet.
+                    </td>
                   </tr>
-                ))}
+                ) : (
+                  activities.map((a) => (
+                    <tr key={a.id} className="hover:bg-emerald-50/30 transition-colors">
+                      <td className="px-4 py-2.5 font-medium text-emerald-950">{a.name}</td>
+                      <td className="px-4 py-2.5 text-xs text-slate-600">{a.projectName}</td>
+                      <td className="px-4 py-2.5 text-xs text-slate-600">Unit: {a.unit}</td>
+                      <td className="px-4 py-2.5 text-xs font-semibold text-emerald-700">{a.category}</td>
+                      {canEdit && (
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              aria-label={`Edit activity ${a.name}`}
+                              onClick={() =>
+                                setEditingActivity({
+                                  id: a.id,
+                                  projectId: a.projectId,
+                                  name: a.name,
+                                  unit: a.unit,
+                                  category: a.category,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Delete activity ${a.name}`}
+                              onClick={() =>
+                                setConfirmDelete({
+                                  type: 'activity',
+                                  id: a.id,
+                                  label: a.name,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Delete
+                            </button>
+                          </div>
+                        </td>
+                      )}
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -502,6 +724,38 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                   onChange={(e) => setTgtForm({ ...tgtForm, title: e.target.value })}
                   className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 />
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-5">
+                <select
+                  aria-label="Target Geographic Level"
+                  value={tgtForm.geoLevel}
+                  onChange={(e) =>
+                    setTgtForm({
+                      ...tgtForm,
+                      geoLevel: e.target.value as 'VILLAGE' | 'TALUKA' | 'DISTRICT' | 'STATE',
+                    })
+                  }
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="VILLAGE">Level: Village</option>
+                  <option value="TALUKA">Level: Taluka</option>
+                  <option value="DISTRICT">Level: District</option>
+                  <option value="STATE">Level: State</option>
+                </select>
+                <select
+                  aria-label="Target Operational Village"
+                  value={tgtForm.villageId}
+                  onChange={(e) => setTgtForm({ ...tgtForm, villageId: e.target.value })}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="">All Operational Villages</option>
+                  {villages.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name} ({v.districtName})
+                    </option>
+                  ))}
+                </select>
                 <input
                   required
                   type="number"
@@ -524,13 +778,63 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                   onChange={(e) => setTgtForm({ ...tgtForm, unit: e.target.value })}
                   className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 />
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors"
-                >
-                  Save Target
-                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3 items-end">
+                <div className="flex flex-col gap-1">
+                  <label
+                    htmlFor="tgt-period-from"
+                    className="text-[11px] font-semibold uppercase tracking-wide text-emerald-800"
+                  >
+                    Period From *
+                  </label>
+                  <input
+                    id="tgt-period-from"
+                    required
+                    type="date"
+                    aria-label="Target Period From"
+                    value={tgtForm.periodStart}
+                    onChange={(e) =>
+                      setTgtForm((prev) => ({
+                        ...prev,
+                        periodStart: e.target.value,
+                        periodEnd:
+                          prev.periodEnd && prev.periodEnd < e.target.value
+                            ? e.target.value
+                            : prev.periodEnd,
+                      }))
+                    }
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-emerald-950"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label
+                    htmlFor="tgt-period-to"
+                    className="text-[11px] font-semibold uppercase tracking-wide text-emerald-800"
+                  >
+                    Period To *
+                  </label>
+                  <input
+                    id="tgt-period-to"
+                    required
+                    type="date"
+                    min={tgtForm.periodStart || undefined}
+                    aria-label="Target Period To"
+                    value={tgtForm.periodEnd}
+                    onChange={(e) => setTgtForm({ ...tgtForm, periodEnd: e.target.value })}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-emerald-950"
+                  />
+                </div>
+                <div className="flex md:justify-end">
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="w-full md:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors"
+                  >
+                    {saving && <Loader2 className="h-4 w-4 animate-spin" />}
+                    Save Target
+                  </button>
+                </div>
               </div>
             </form>
           )}
@@ -545,28 +849,71 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                   <th className="px-4 py-3 font-semibold text-right">Target Qty</th>
                   <th className="px-4 py-3 font-semibold text-right">Target Beneficiaries</th>
                   <th className="px-4 py-3 font-semibold">Period</th>
+                  {canEdit && <th className="px-4 py-3 font-semibold text-right">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-emerald-50">
-                {targets.map((t) => (
-                  <tr key={t.id}>
-                    <td className="px-4 py-3 font-medium text-emerald-950">{t.title}</td>
-                    <td className="px-4 py-3 text-xs text-slate-600">
-                      {t.projectName}
-                      {t.activityName ? ` · ${t.activityName}` : ''}
-                    </td>
-                    <td className="px-4 py-3 text-xs font-semibold text-emerald-700">{t.level}</td>
-                    <td className="px-4 py-3 text-right tabular-nums">
-                      {t.targetQuantity.toLocaleString('en-IN')} {t.unit}
-                    </td>
-                    <td className="px-4 py-3 text-right tabular-nums">
-                      {t.targetBeneficiaries.toLocaleString('en-IN')}
-                    </td>
-                    <td className="px-4 py-3 text-xs tabular-nums text-slate-500">
-                      {t.periodStart} → {t.periodEnd}
+                {targets.length === 0 ? (
+                  <tr>
+                    <td colSpan={canEdit ? 7 : 6} className="px-4 py-6 text-center text-slate-500">
+                      No indicator targets configured yet.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  targets.map((t) => (
+                    <tr key={t.id} className="hover:bg-emerald-50/30 transition-colors">
+                      <td className="px-4 py-3 font-medium text-emerald-950">{t.title}</td>
+                      <td className="px-4 py-3 text-xs text-slate-600">
+                        {t.projectName}
+                        {t.activityName ? ` · ${t.activityName}` : ''}
+                      </td>
+                      <td className="px-4 py-3 text-xs font-semibold text-emerald-700">
+                        <div>{t.level}</div>
+                        <div className="text-[11px] font-normal text-slate-500">
+                          {t.geoLevel ?? 'VILLAGE'}
+                          {t.villageName ? ` · ${t.villageName}` : ''}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums">
+                        {t.targetQuantity.toLocaleString('en-IN')} {t.unit}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums">
+                        {t.targetBeneficiaries.toLocaleString('en-IN')}
+                      </td>
+                      <td className="px-4 py-3 text-xs tabular-nums text-slate-500 whitespace-nowrap">
+                        {t.periodStart} → {t.periodEnd}
+                      </td>
+                      {canEdit && (
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            aria-label={`Edit target ${t.title}`}
+                            onClick={() =>
+                              setEditingTarget({
+                                id: t.id,
+                                projectId: t.projectId,
+                                activityId: t.activityId ?? '',
+                                villageId: t.villageId ?? '',
+                                geoLevel: t.geoLevel ?? 'VILLAGE',
+                                level: t.level,
+                                title: t.title,
+                                unit: t.unit,
+                                targetQuantity: String(t.targetQuantity),
+                                targetBeneficiaries: String(t.targetBeneficiaries),
+                                periodStart: t.periodStart,
+                                periodEnd: t.periodEnd,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            Edit
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -713,6 +1060,473 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                 )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* In-App Edit Project Activity Modal */}
+      {editingActivity && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-activity-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-emerald-950/50 p-4 backdrop-blur-xs"
+        >
+          <form
+            onSubmit={handleUpdateActivity}
+            className="w-full max-w-md rounded-2xl border border-emerald-100 bg-white p-6 shadow-xl space-y-4"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
+                  <Pencil className="h-4 w-4" />
+                </div>
+                <h2 id="edit-activity-title" className="text-base font-bold text-emerald-950">
+                  Edit Project Activity
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Close edit dialog"
+                onClick={() => setEditingActivity(null)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-emerald-50 hover:text-emerald-900"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-emerald-900 mb-1">
+                  Project *
+                </label>
+                <select
+                  required
+                  value={editingActivity.projectId}
+                  onChange={(e) =>
+                    setEditingActivity({ ...editingActivity, projectId: e.target.value })
+                  }
+                  className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                >
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.code} — {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-emerald-900 mb-1">
+                  Activity Name *
+                </label>
+                <input
+                  required
+                  minLength={2}
+                  value={editingActivity.name}
+                  onChange={(e) =>
+                    setEditingActivity({ ...editingActivity, name: e.target.value })
+                  }
+                  className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-emerald-900 mb-1">
+                    Unit
+                  </label>
+                  <input
+                    value={editingActivity.unit}
+                    onChange={(e) =>
+                      setEditingActivity({ ...editingActivity, unit: e.target.value })
+                    }
+                    placeholder="Households, Sessions..."
+                    className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-emerald-900 mb-1">
+                    Logframe Category
+                  </label>
+                  <select
+                    value={editingActivity.category}
+                    onChange={(e) =>
+                      setEditingActivity({
+                        ...editingActivity,
+                        category: e.target.value as IndicatorLevel,
+                      })
+                    }
+                    className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                  >
+                    <option value="INPUT">INPUT</option>
+                    <option value="ACTIVITY">ACTIVITY</option>
+                    <option value="OUTPUT">OUTPUT</option>
+                    <option value="OUTCOME">OUTCOME</option>
+                    <option value="IMPACT">IMPACT</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={updatingActivity}
+                onClick={() => setEditingActivity(null)}
+                className="rounded-xl border border-emerald-200 bg-white px-4 py-2 text-sm font-semibold text-emerald-900 hover:bg-emerald-50 disabled:opacity-60 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={updatingActivity}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors"
+              >
+                {updatingActivity && <Loader2 className="h-4 w-4 animate-spin" />}
+                {updatingActivity ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* In-App Edit Indicator / Activity Target Modal */}
+      {editingTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-target-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-emerald-950/50 p-4 backdrop-blur-xs"
+        >
+          <form
+            onSubmit={handleUpdateTarget}
+            className="w-full max-w-lg rounded-2xl border border-emerald-100 bg-white p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
+                  <Target className="h-4 w-4" />
+                </div>
+                <h2 id="edit-target-title" className="text-base font-bold text-emerald-950">
+                  Edit Indicator / Activity Target
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Close edit target dialog"
+                onClick={() => setEditingTarget(null)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-emerald-50 hover:text-emerald-900"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-semibold text-emerald-900 mb-1">
+                    Project *
+                  </label>
+                  <select
+                    required
+                    value={editingTarget.projectId}
+                    onChange={(e) => {
+                      const nextProjectId = e.target.value;
+                      const stillValid = activities.some(
+                        (a) => a.id === editingTarget.activityId && a.projectId === nextProjectId
+                      );
+                      setEditingTarget({
+                        ...editingTarget,
+                        projectId: nextProjectId,
+                        activityId: stillValid ? editingTarget.activityId : '',
+                      });
+                    }}
+                    className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                  >
+                    {projects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.code} — {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-emerald-900 mb-1">
+                    Activity
+                  </label>
+                  <select
+                    value={editingTarget.activityId}
+                    onChange={(e) =>
+                      setEditingTarget({ ...editingTarget, activityId: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                  >
+                    <option value="">All / Project-Level</option>
+                    {activities
+                      .filter((a) => a.projectId === editingTarget.projectId)
+                      .map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-semibold text-emerald-900 mb-1">
+                    Geographic Level
+                  </label>
+                  <select
+                    value={editingTarget.geoLevel}
+                    onChange={(e) =>
+                      setEditingTarget({
+                        ...editingTarget,
+                        geoLevel: e.target.value as 'VILLAGE' | 'TALUKA' | 'DISTRICT' | 'STATE',
+                      })
+                    }
+                    className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                  >
+                    <option value="VILLAGE">Village</option>
+                    <option value="TALUKA">Taluka</option>
+                    <option value="DISTRICT">District</option>
+                    <option value="STATE">State</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-emerald-900 mb-1">
+                    Target Village (Optional)
+                  </label>
+                  <select
+                    value={editingTarget.villageId}
+                    onChange={(e) =>
+                      setEditingTarget({ ...editingTarget, villageId: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                  >
+                    <option value="">All Operational Villages</option>
+                    {villages.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name} ({v.districtName})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold text-emerald-900 mb-1">
+                    Target Indicator Title *
+                  </label>
+                  <input
+                    required
+                    minLength={2}
+                    value={editingTarget.title}
+                    onChange={(e) =>
+                      setEditingTarget({ ...editingTarget, title: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-emerald-900 mb-1">
+                    Indicator Type
+                  </label>
+                  <select
+                    value={editingTarget.level}
+                    onChange={(e) =>
+                      setEditingTarget({
+                        ...editingTarget,
+                        level: e.target.value as IndicatorLevel,
+                      })
+                    }
+                    className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                  >
+                    <option value="ACTIVITY">ACTIVITY</option>
+                    <option value="OUTPUT">OUTPUT</option>
+                    <option value="OUTCOME">OUTCOME</option>
+                    <option value="IMPACT">IMPACT</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="block text-xs font-semibold text-emerald-900 mb-1">
+                    Target Qty *
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    min={0}
+                    value={editingTarget.targetQuantity}
+                    onChange={(e) =>
+                      setEditingTarget({ ...editingTarget, targetQuantity: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-emerald-900 mb-1">
+                    Beneficiaries *
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    min={0}
+                    value={editingTarget.targetBeneficiaries}
+                    onChange={(e) =>
+                      setEditingTarget({ ...editingTarget, targetBeneficiaries: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-emerald-900 mb-1">
+                    Unit
+                  </label>
+                  <input
+                    value={editingTarget.unit}
+                    onChange={(e) =>
+                      setEditingTarget({ ...editingTarget, unit: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="edit-tgt-period-from"
+                    className="block text-xs font-semibold text-emerald-900 mb-1"
+                  >
+                    Period From *
+                  </label>
+                  <input
+                    id="edit-tgt-period-from"
+                    required
+                    type="date"
+                    value={editingTarget.periodStart}
+                    onChange={(e) =>
+                      setEditingTarget((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              periodStart: e.target.value,
+                              periodEnd:
+                                prev.periodEnd && prev.periodEnd < e.target.value
+                                  ? e.target.value
+                                  : prev.periodEnd,
+                            }
+                          : null
+                      )
+                    }
+                    className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="edit-tgt-period-to"
+                    className="block text-xs font-semibold text-emerald-900 mb-1"
+                  >
+                    Period To *
+                  </label>
+                  <input
+                    id="edit-tgt-period-to"
+                    required
+                    type="date"
+                    min={editingTarget.periodStart || undefined}
+                    value={editingTarget.periodEnd}
+                    onChange={(e) =>
+                      setEditingTarget({ ...editingTarget, periodEnd: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={updatingTarget}
+                onClick={() => setEditingTarget(null)}
+                className="rounded-xl border border-emerald-200 bg-white px-4 py-2 text-sm font-semibold text-emerald-900 hover:bg-emerald-50 disabled:opacity-60 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={updatingTarget}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors"
+              >
+                {updatingTarget && <Loader2 className="h-4 w-4 animate-spin" />}
+                {updatingTarget ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* In-App Delete Confirmation Modal */}
+      {confirmDelete && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-confirm-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-emerald-950/50 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-emerald-100 bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-red-50 text-red-600">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div className="space-y-1">
+                <h2 id="delete-confirm-title" className="text-base font-bold text-emerald-950">
+                  Delete {confirmDelete.type === 'project' ? 'Project' : 'Project Activity'}?
+                </h2>
+                <p className="text-sm text-slate-600">
+                  Are you sure you want to permanently delete{' '}
+                  <span className="font-semibold text-emerald-950">{confirmDelete.label}</span>?
+                </p>
+                {confirmDelete.type === 'project' ? (
+                  <p className="text-xs text-red-700 bg-red-50 border border-red-100 rounded-lg p-2.5 mt-2">
+                    Deleting this project will also permanently remove its linked activities,
+                    targets, forms, field submissions, and project finance entries.
+                  </p>
+                ) : (
+                  <p className="text-xs text-slate-500 mt-1">
+                    Existing field submissions and targets will remain intact with this activity
+                    unlinked.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setConfirmDelete(null)}
+                className="rounded-xl border border-emerald-200 bg-white px-4 py-2 text-sm font-semibold text-emerald-900 hover:bg-emerald-50 disabled:opacity-60 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={handleConfirmDelete}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-60 transition-colors"
+              >
+                {deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+                {deleting ? 'Deleting...' : 'Confirm Delete'}
+              </button>
+            </div>
           </div>
         </div>
       )}
