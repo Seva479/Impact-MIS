@@ -1,16 +1,25 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   ArrowLeftCircle,
   CheckSquare,
   Eye,
   FolderKanban,
   LayoutDashboard,
+  Loader2,
   Menu,
   Smartphone,
   Sparkles,
 } from 'lucide-react';
-import { getAuthToken, setAuthToken } from './lib/api';
+import {
+  apiFetch,
+  getAuthToken,
+  registerSessionRecoveryHandler,
+  registerUnauthorizedHandler,
+  setAuthToken,
+} from './lib/api';
 import { signOutGoogle } from './lib/googleAuth';
+import { auth, testConnection } from './lib/firebase';
 import { FINANCE_ROLES, LEADERSHIP_ROLES, type AuthUser } from './types/mis';
 import { LoginView } from './components/auth/LoginView';
 import { Sidebar, type AppRoute } from './components/layout/Sidebar';
@@ -52,9 +61,11 @@ function uHasApprovalRights(user: AuthUser): boolean {
 
 export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [restoringSession, setRestoringSession] = useState<boolean>(true);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [adminBackup, setAdminBackup] = useState<{
     user: AuthUser;
-    token: string;
+    token: string | null;
     returnRoute: AppRoute;
   } | null>(null);
   const [activeRoute, setActiveRoute] = useState<AppRoute>('dashboard');
@@ -62,7 +73,222 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const { isOnline, simulatedOffline, setSimulatedOffline } = useOnlineStatus();
 
+  const userRef = useRef<AuthUser | null>(null);
+  const adminBackupRef = useRef<{
+    user: AuthUser;
+    token: string | null;
+    returnRoute: AppRoute;
+  } | null>(null);
+  userRef.current = user;
+  adminBackupRef.current = adminBackup;
+
+  async function tryFirebaseSuperAdminRestore(
+    explicitFbUser?: FirebaseUser | null
+  ): Promise<{ token: string; user: AuthUser } | null> {
+    try {
+      const fbUser =
+        explicitFbUser !== undefined
+          ? explicitFbUser
+          : auth.currentUser ??
+            (await new Promise<FirebaseUser | null>((resolve) => {
+              let settled = false;
+              const timer = window.setTimeout(() => {
+                if (!settled) {
+                  settled = true;
+                  unsubscribe();
+                  resolve(auth.currentUser);
+                }
+              }, 2000);
+              const unsubscribe = onAuthStateChanged(auth, (u) => {
+                if (!settled) {
+                  settled = true;
+                  window.clearTimeout(timer);
+                  unsubscribe();
+                  resolve(u);
+                }
+              });
+            }));
+
+      if (!fbUser || !fbUser.email) return null;
+      const idToken = await fbUser.getIdToken();
+      if (!idToken) return null;
+
+      const res = await fetch('/api/auth/firebase-super-admin-refresh', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+      });
+      if (!res.ok) return null;
+      const body = (await res.json().catch(() => null)) as {
+        token?: string;
+        user?: AuthUser;
+      } | null;
+      if (!body?.token || !body?.user) return null;
+      setAuthToken(body.token);
+      return { token: body.token, user: body.user };
+    } catch {
+      return null;
+    }
+  }
+
+  useEffect(() => {
+    void testConnection();
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiFetch<{
+          authenticated: boolean;
+          user: AuthUser | null;
+          token?: string;
+        }>('/api/auth/session');
+        if (cancelled) return;
+        if (res.authenticated && res.user) {
+          if (res.token) setAuthToken(res.token);
+          setUser(res.user);
+          setActiveRoute(defaultRouteFor(res.user));
+          return;
+        }
+        // If server session was reset (e.g. cold restart), silently restore Super Admin via Firebase Auth
+        const restored = await tryFirebaseSuperAdminRestore();
+        if (cancelled) return;
+        if (restored) {
+          setUser(restored.user);
+          setActiveRoute(defaultRouteFor(restored.user));
+        } else {
+          setAuthToken(null);
+        }
+      } catch {
+        if (cancelled) return;
+        setAuthToken(null);
+      } finally {
+        if (!cancelled) setRestoringSession(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    registerSessionRecoveryHandler(async () => {
+      try {
+        // 1. Check whether the HttpOnly cookie session is still valid on the server
+        const sessRes = await fetch('/api/auth/session', {
+          credentials: 'same-origin',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        let baseToken: string | null = null;
+        let baseUser: AuthUser | null = null;
+        if (sessRes.ok) {
+          const sess = (await sessRes.json().catch(() => null)) as {
+            authenticated?: boolean;
+            user?: AuthUser | null;
+            token?: string;
+          } | null;
+          if (sess?.authenticated && sess.user && sess.token) {
+            baseToken = sess.token;
+            baseUser = sess.user;
+          }
+        }
+
+        // 2. If server cookie is gone, try silent Super Admin recovery via Firebase Auth
+        if (!baseToken || !baseUser) {
+          const restored = await tryFirebaseSuperAdminRestore(auth.currentUser);
+          if (restored) {
+            baseToken = restored.token;
+            baseUser = restored.user;
+          }
+        }
+
+        if (!baseToken || !baseUser) return null;
+
+        // 3. If user was impersonating a staff member, transparently re-issue impersonation token
+        const activeBackup = adminBackupRef.current;
+        const activeUser = userRef.current;
+        if (activeBackup && activeUser && activeUser.id !== baseUser.id) {
+          const impRes = await fetch('/api/auth/impersonate', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${baseToken}`,
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+            body: JSON.stringify({ targetUserId: activeUser.id }),
+          });
+          if (impRes.ok) {
+            const impData = (await impRes.json().catch(() => null)) as {
+              token?: string;
+              user?: AuthUser;
+            } | null;
+            if (impData?.token && impData?.user) {
+              setAdminBackup({ ...activeBackup, token: baseToken, user: baseUser });
+              setAuthToken(impData.token);
+              setUser(impData.user);
+              return impData.token;
+            }
+          }
+        }
+
+        setAuthToken(baseToken);
+        setUser(baseUser);
+        return baseToken;
+      } catch {
+        return null;
+      }
+    });
+
+    registerUnauthorizedHandler(() => {
+      setAuthToken(null);
+      setAdminBackup(null);
+      setUser(null);
+      setMobileMenuOpen(false);
+      setSessionNotice('Your session expired. Please sign in again to continue.');
+    });
+
+    return () => {
+      registerSessionRecoveryHandler(null);
+      registerUnauthorizedHandler(null);
+    };
+  }, []);
+
+  // Keep active sessions alive automatically every 15 minutes and whenever returning to the tab
+  useEffect(() => {
+    if (!user) return;
+    let lastRefreshAt = Date.now();
+    const keepAlive = () => {
+      const now = Date.now();
+      if (now - lastRefreshAt < 5 * 60 * 1000) return;
+      lastRefreshAt = now;
+      void apiFetch<{ ok: boolean; token?: string }>('/api/auth/refresh', {
+        method: 'POST',
+      })
+        .then((res) => {
+          if (res?.token) setAuthToken(res.token);
+        })
+        .catch(() => {
+          // Handled transparently by recovery handler if needed
+        });
+    };
+
+    const intervalId = window.setInterval(keepAlive, 15 * 60 * 1000);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        keepAlive();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [user]);
+
   function handleAuthenticated(nextUser: AuthUser) {
+    setSessionNotice(null);
     setAdminBackup(null);
     setUser(nextUser);
     setActiveRoute(defaultRouteFor(nextUser));
@@ -70,7 +296,7 @@ export default function App() {
 
   function handleStartImpersonation(targetUser: AuthUser, targetToken: string) {
     const currentToken = getAuthToken();
-    if (user && currentToken && !adminBackup) {
+    if (user && !adminBackup) {
       setAdminBackup({
         user,
         token: currentToken,
@@ -93,9 +319,11 @@ export default function App() {
   }
 
   function handleLogout() {
+    void apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     setAuthToken(null);
     setAdminBackup(null);
     setUser(null);
+    setSessionNotice(null);
     setMobileMenuOpen(false);
     void signOutGoogle();
   }
@@ -114,8 +342,19 @@ export default function App() {
     navigateTo('reports');
   }
 
+  if (restoringSession) {
+    return (
+      <div className="min-h-screen bg-[#f2f9f5] flex items-center justify-center p-6">
+        <div className="flex items-center gap-3 rounded-2xl border border-emerald-200 bg-white px-6 py-4 shadow-sm">
+          <Loader2 className="h-5 w-5 animate-spin text-emerald-700" />
+          <span className="text-sm font-semibold text-emerald-950">Restoring your workspace...</span>
+        </div>
+      </div>
+    );
+  }
+
   if (!user) {
-    return <LoginView onAuthenticated={handleAuthenticated} />;
+    return <LoginView onAuthenticated={handleAuthenticated} sessionNotice={sessionNotice} />;
   }
 
   const effectiveRoute = canAccessRoute(user, activeRoute)
@@ -200,7 +439,11 @@ export default function App() {
           )}
           {effectiveRoute === 'projects' && <ProjectsView user={user} />}
           {effectiveRoute === 'forms' && (
-            <FormsView onOpenAutoReport={handleOpenAutoReport} />
+            <FormsView
+              user={user}
+              onOpenAutoReport={handleOpenAutoReport}
+              onNavigateToDashboard={() => navigateTo('dashboard')}
+            />
           )}
           {effectiveRoute === 'field-collect' && (
             <FieldCollectView
@@ -217,9 +460,13 @@ export default function App() {
               onOpenBranding={() => navigateTo('ngo-profile')}
             />
           )}
-          {effectiveRoute === 'finance' && <FinanceView />}
+          {effectiveRoute === 'finance' && <FinanceView user={user} />}
           {effectiveRoute === 'reports' && (
-            <ReportsView user={user} initialReportKey={selectedReportKey} />
+            <ReportsView
+              user={user}
+              initialReportKey={selectedReportKey}
+              onNavigate={navigateTo}
+            />
           )}
         </main>
 

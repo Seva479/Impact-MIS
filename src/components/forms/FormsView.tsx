@@ -25,17 +25,28 @@ import {
   Loader2,
   MapPin,
   Plus,
+  Send,
   Trash2,
   Upload,
   Users,
   X,
 } from 'lucide-react';
 import { apiFetch, fileToBase64, getAuthToken } from '../../lib/api';
+import {
+  addCustomFormSubmissionInFirestore,
+  saveCustomFormInFirestore,
+  subscribeCustomFormSubmissions,
+  type FirestoreCustomFormSubmission,
+} from '../../lib/firestoreService';
 import { useI18n } from '../../lib/i18n';
+import { BulkExcelUploadModal } from './BulkExcelUploadModal';
+import { formatDateDDMMYYYY } from '../../utils/dateFormat';
+import { DateInputDDMMYYYY } from '../common/DateInputDDMMYYYY';
 import type { AutoFormAnalytics } from '../../utils/dynamicEngine';
 import type {
   Activity,
   AggregationType,
+  AuthUser,
   DashboardMetricCategory,
   DashboardWidget,
   FieldType,
@@ -98,15 +109,18 @@ function slugKey(label: string, idx: number) {
   return s || `field_${idx + 1}`;
 }
 
-export const FormsView: React.FC<{ onOpenAutoReport?: (reportKey: string) => void }> = ({
-  onOpenAutoReport,
-}) => {
+export const FormsView: React.FC<{
+  user?: AuthUser;
+  onOpenAutoReport?: (reportKey: string) => void;
+  onNavigateToDashboard?: () => void;
+}> = ({ user, onOpenAutoReport, onNavigateToDashboard }) => {
   const { t } = useI18n();
   const [forms, setForms] = useState<FormTemplate[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [activities, setActivities] = useState<Activity[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -135,15 +149,16 @@ export const FormsView: React.FC<{ onOpenAutoReport?: (reportKey: string) => voi
   const [widgets, setWidgets] = useState<DashboardWidget[]>([]);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
 
-  // Bulk Upload Modal
-  const [bulkForm, setBulkForm] = useState<FormTemplate | null>(null);
-  const [bulkUploading, setBulkUploading] = useState(false);
-  const [bulkSummary, setBulkSummary] = useState<{
-    totalRows: number;
-    successRows: number;
-    failedRows: number;
-    errors: { rowNumber: number; message: string }[];
-  } | null>(null);
+  // 4.4 Bulk Excel Upload Modal + Firestore existing submissions for duplicate check
+  const [bulkModalOpen, setBulkModalOpen] = useState(false);
+  const [bulkModalFormId, setBulkModalFormId] = useState<string | undefined>(undefined);
+  const [fsExistingSubmissions, setFsExistingSubmissions] = useState<FirestoreCustomFormSubmission[]>([]);
+
+  // Quick Submit Custom Form Data Modal
+  const [submitModalForm, setSubmitModalForm] = useState<FormTemplate | null>(null);
+  const [submitValues, setSubmitValues] = useState<Record<string, string>>({});
+  const [submitDate, setSubmitDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [submittingEntry, setSubmittingEntry] = useState(false);
 
   async function openAutoDashboard(form: FormTemplate) {
     setAutoDashOpen(true);
@@ -184,7 +199,11 @@ export const FormsView: React.FC<{ onOpenAutoReport?: (reportKey: string) => voi
 
   useEffect(() => {
     loadAll();
-  }, []);
+    const unsub = subscribeCustomFormSubmissions(user?.organizationId ?? null, (rows) => {
+      setFsExistingSubmissions(rows);
+    });
+    return () => unsub();
+  }, [user?.organizationId]);
 
   function openNewBuilder() {
     setEditingId(null);
@@ -301,18 +320,45 @@ export const FormsView: React.FC<{ onOpenAutoReport?: (reportKey: string) => voi
         fields: normalizedFields,
         widgets,
       };
+      let savedFormId = editingId;
       if (editingId) {
         await apiFetch(`/api/forms/${editingId}`, {
           method: 'PATCH',
           body: JSON.stringify(payload),
         });
       } else {
-        await apiFetch('/api/forms', {
+        const res = await apiFetch<{ form?: { id: string }; id?: string }>('/api/forms', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
+        savedFormId = res?.form?.id ?? res?.id ?? null;
       }
+
+      // Persist form definition to Firebase Firestore as well
+      const linkedProj = projects.find((p) => p.id === projectId);
+      try {
+        await saveCustomFormInFirestore({
+          id: savedFormId ?? undefined,
+          ngoId: user?.organizationId || 'org_workspace',
+          ngoName: user?.organizationName || 'NGO Workspace',
+          projectId: projectId || 'general',
+          projectName: linkedProj?.name || 'General Program',
+          title,
+          description,
+          fields: normalizedFields.map((f) => ({
+            fieldKey: f.fieldKey,
+            label: f.label,
+            fieldType: f.fieldType,
+            isRequired: Boolean(f.isRequired),
+            options: Array.isArray(f.optionsJson) ? f.optionsJson : undefined,
+          })),
+        });
+      } catch {
+        // Non-fatal if user is signed in via local NGO staff session without Firebase Auth
+      }
+
       setBuilderOpen(false);
+      setNotice(t('forms.savedSuccess', 'Custom form saved & published.'));
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save custom form');
@@ -321,11 +367,99 @@ export const FormsView: React.FC<{ onOpenAutoReport?: (reportKey: string) => voi
     }
   }
 
+  function openQuickSubmit(form: FormTemplate) {
+    const defaults: Record<string, string> = {};
+    for (const fld of form.fields) {
+      defaults[fld.fieldKey] = fld.fieldType === 'DATE' ? new Date().toISOString().slice(0, 10) : '';
+    }
+    setSubmitValues(defaults);
+    setSubmitDate(new Date().toISOString().slice(0, 10));
+    setSubmitModalForm(form);
+    setError(null);
+  }
+
+  async function handleQuickSubmitEntry(e: React.FormEvent) {
+    e.preventDefault();
+    if (!submitModalForm) return;
+    setSubmittingEntry(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const parsedData: Record<string, string | number | boolean | null> = {};
+      let beneficiaryCount = 0;
+      for (const fld of submitModalForm.fields) {
+        const raw = submitValues[fld.fieldKey] ?? '';
+        if (fld.fieldType === 'NUMBER' || fld.fieldType === 'DECIMAL') {
+          const n = raw === '' ? null : Number(raw);
+          parsedData[fld.fieldKey] = n !== null && Number.isFinite(n) ? n : null;
+          if (
+            n !== null &&
+            Number.isFinite(n) &&
+            /beneficiar|participant|farmer|member|count/i.test(fld.label + ' ' + fld.fieldKey)
+          ) {
+            beneficiaryCount = Math.max(beneficiaryCount, Math.round(n));
+          }
+        } else if (fld.fieldType === 'CHECKBOX') {
+          parsedData[fld.fieldKey] = raw === 'true' || raw === 'Yes';
+        } else {
+          parsedData[fld.fieldKey] = raw;
+        }
+      }
+
+      const clientUuid = `sub_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const collectedIso = new Date(`${submitDate}T12:00:00Z`).toISOString();
+
+      await apiFetch('/api/submissions/sync', {
+        method: 'POST',
+        body: JSON.stringify({
+          submissions: [
+            {
+              clientSubmissionId: clientUuid,
+              formId: submitModalForm.id,
+              beneficiaryCount,
+              collectedAt: collectedIso,
+              dataJson: parsedData,
+            },
+          ],
+        }),
+      });
+
+      const linkedProj = projects.find((p) => p.id === submitModalForm.projectId);
+      try {
+        await addCustomFormSubmissionInFirestore({
+          id: clientUuid,
+          formId: submitModalForm.id,
+          formTitle: submitModalForm.title,
+          ngoId: user?.organizationId || 'org_workspace',
+          ngoName: user?.organizationName || 'NGO Workspace',
+          projectId: submitModalForm.projectId || 'general',
+          projectName: linkedProj?.name || submitModalForm.projectName || 'General Program',
+          submittedAt: collectedIso,
+          fields: parsedData,
+          source: 'form_submission',
+          uploadedBy: user?.email || user?.fullName || 'staff',
+        });
+      } catch {
+        // Non-fatal if NGO staff session is not Google-authenticated
+      }
+
+      window.dispatchEvent(new Event('impactmis:submissions-updated'));
+      setSubmitModalForm(null);
+      setNotice(t('forms.entrySubmitted', 'Form entry saved and reflected in Dashboard & Reports!'));
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to submit form entry');
+    } finally {
+      setSubmittingEntry(false);
+    }
+  }
+
   async function handleDownloadTemplate(form: FormTemplate) {
     setError(null);
     try {
       const token = getAuthToken();
       const res = await fetch(`/api/forms/${form.id}/template`, {
+        credentials: 'same-origin',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       if (!res.ok) throw new Error('Failed to download Excel template');
@@ -343,52 +477,45 @@ export const FormsView: React.FC<{ onOpenAutoReport?: (reportKey: string) => voi
     }
   }
 
-  async function handleBulkFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file || !bulkForm) return;
-    setBulkUploading(true);
-    setBulkSummary(null);
-    setError(null);
-    try {
-      const base64 = await fileToBase64(file);
-      const res = await apiFetch<{
-        summary: {
-          totalRows: number;
-          successRows: number;
-          failedRows: number;
-          errors: { rowNumber: number; message: string }[];
-        };
-      }>('/api/submissions/bulk', {
-        method: 'POST',
-        body: JSON.stringify({
-          formId: bulkForm.id,
-          fileName: file.name,
-          base64,
-        }),
-      });
-      setBulkSummary(res.summary);
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Bulk import failed');
-    } finally {
-      setBulkUploading(false);
-      e.target.value = '';
-    }
-  }
-
   return (
     <div className="space-y-6">
       <div className="rounded-2xl bg-emerald-950 px-6 py-5 text-white shadow-sm flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-white">Custom MIS Forms &amp; Bulk Excel Upload</h1>
+          <h1 className="text-2xl font-bold text-white">
+            {t('forms.title', 'Custom MIS Forms & Bulk Excel Upload')}
+          </h1>
           <p className="text-sm text-emerald-200/90 mt-0.5">
-            Build Google-Forms-style field templates, auto-generate from Excel, link dashboard widgets, and import bulk rows.
+            {t(
+              'forms.subtitle',
+              'Build custom field templates, upload Excel data in bulk, submit entries, and view live auto-generated dashboards & reports.'
+            )}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setBulkModalFormId(forms[0]?.id);
+              setBulkModalOpen(true);
+            }}
+            className="inline-flex items-center gap-2 rounded-xl border border-emerald-500/70 bg-emerald-800 px-4 py-2.5 text-sm font-bold text-white hover:bg-emerald-700 whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Upload className="h-4 w-4 text-emerald-300" />
+            {t('forms.uploadExcel', 'Upload Excel')}
+          </button>
+          {forms.length > 0 && (
+            <button
+              type="button"
+              onClick={() => openQuickSubmit(forms[0])}
+              className="inline-flex items-center gap-2 rounded-xl border border-emerald-600/60 bg-emerald-900 px-4 py-2.5 text-sm font-semibold text-emerald-100 hover:bg-emerald-800 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Send className="h-4 w-4 text-emerald-300" />
+              {t('forms.submitData', 'Submit Data')}
+            </button>
+          )}
           <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-emerald-600/60 bg-emerald-900 px-4 py-2.5 text-sm font-semibold text-emerald-100 hover:bg-emerald-800 whitespace-nowrap shrink-0 transition-colors">
             <FileSpreadsheet className="h-4 w-4 text-emerald-300" />
-            Auto-Generate from Excel
+            {t('forms.autoGenExcel', 'Auto-Generate from Excel')}
             <input
               type="file"
               accept=".xlsx,.xls,.csv"
@@ -402,7 +529,7 @@ export const FormsView: React.FC<{ onOpenAutoReport?: (reportKey: string) => voi
             className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-emerald-950 hover:bg-emerald-400 whitespace-nowrap shrink-0 transition-colors"
           >
             <Plus className="h-4 w-4" />
-            Build New Form
+            {t('forms.buildNew', 'Build New Form')}
           </button>
         </div>
       </div>
@@ -410,6 +537,12 @@ export const FormsView: React.FC<{ onOpenAutoReport?: (reportKey: string) => voi
       {error && (
         <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
           {error}
+        </div>
+      )}
+      {notice && (
+        <div role="status" className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          {notice}
         </div>
       )}
 
@@ -862,14 +995,22 @@ export const FormsView: React.FC<{ onOpenAutoReport?: (reportKey: string) => voi
                 </button>
                 <button
                   type="button"
+                  onClick={() => openQuickSubmit(f)}
+                  className="inline-flex items-center gap-1 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 whitespace-nowrap transition-colors"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  {t('forms.submitData', 'Submit Data')}
+                </button>
+                <button
+                  type="button"
                   onClick={() => {
-                    setBulkForm(f);
-                    setBulkSummary(null);
+                    setBulkModalFormId(f.id);
+                    setBulkModalOpen(true);
                   }}
                   className="inline-flex items-center gap-1 rounded-xl border border-emerald-800 bg-emerald-950 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-900 whitespace-nowrap transition-colors"
                 >
                   <Upload className="h-3.5 w-3.5" />
-                  Bulk Upload
+                  {t('forms.uploadExcel', 'Upload Excel')}
                 </button>
               </div>
             </div>
@@ -1140,7 +1281,7 @@ export const FormsView: React.FC<{ onOpenAutoReport?: (reportKey: string) => voi
                                   {s.villageName ?? 'General Area'} · {s.submittedByName}
                                 </div>
                                 <div className="text-slate-500">
-                                  {s.collectedAt.slice(0, 10)} · {s.status}
+                                  {formatDateDDMMYYYY(s.collectedAt)} · {s.status}
                                 </div>
                               </div>
                               <div className="font-bold tabular-nums text-emerald-700 whitespace-nowrap">
@@ -1159,75 +1300,160 @@ export const FormsView: React.FC<{ onOpenAutoReport?: (reportKey: string) => voi
         </div>
       )}
 
-      {bulkForm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+      {/* 4.4 Bulk Excel Upload Modal (Firestore writeBatch + Mapping + Validation) */}
+      {bulkModalOpen && (
+        <BulkExcelUploadModal
+          key={bulkModalFormId || 'new-upload'}
+          open={bulkModalOpen}
+          onClose={() => setBulkModalOpen(false)}
+          user={user}
+          forms={forms}
+          projects={projects}
+          initialFormId={bulkModalFormId}
+          existingSubmissions={fsExistingSubmissions}
+          onCompleted={() => {
+            window.dispatchEvent(new Event('impactmis:submissions-updated'));
+            void loadAll();
+          }}
+          onNavigateToDashboard={onNavigateToDashboard}
+        />
+      )}
+
+      {/* Quick Submit Entry Modal */}
+      {submitModalForm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="quick-submit-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-emerald-950/60 p-4"
+        >
+          <form
+            onSubmit={handleQuickSubmitEntry}
+            className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border border-emerald-100 bg-white p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-emerald-100 pb-3">
               <div>
-                <h2 className="text-base font-bold text-slate-900">Bulk Excel / CSV Import</h2>
-                <p className="text-xs text-slate-500">{bulkForm.title}</p>
+                <h2 id="quick-submit-title" className="text-base font-bold text-emerald-950">
+                  {t('forms.submitData', 'Submit Data')} · {submitModalForm.title}
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Data is saved directly to Firestore and immediately updates Dashboard Insights &amp; Reports.
+                </p>
               </div>
               <button
                 type="button"
-                onClick={() => setBulkForm(null)}
-                className="p-1 text-slate-400 hover:text-slate-700"
+                aria-label="Close submit modal"
+                onClick={() => setSubmitModalForm(null)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-emerald-50 hover:text-emerald-900"
               >
-                <X className="h-5 w-5" />
+                <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-700 space-y-2">
-              <p>
-                1. Download the pre-formatted Excel template containing{' '}
-                <span className="font-mono">Village Name</span>,{' '}
-                <span className="font-mono">Collection Date</span>, and all question columns.
-              </p>
-              <button
-                type="button"
-                onClick={() => handleDownloadTemplate(bulkForm)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-800 hover:bg-slate-100"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Download Template (.xlsx)
-              </button>
-            </div>
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Submission Date *
+                </label>
+                <DateInputDDMMYYYY
+                  required
+                  aria-label="Submission Date"
+                  value={submitDate}
+                  onChange={(iso) => setSubmitDate(iso)}
+                  className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950"
+                />
+              </div>
 
-            <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 p-6 text-center hover:border-teal-600">
-              {bulkUploading ? (
-                <Loader2 className="h-6 w-6 animate-spin text-teal-700" />
-              ) : (
-                <Upload className="h-6 w-6 text-slate-400" />
-              )}
-              <span className="mt-2 text-sm font-semibold text-slate-800">
-                {bulkUploading ? 'Validating & Importing...' : 'Select Filled Excel or CSV File'}
-              </span>
-              <input
-                type="file"
-                accept=".xlsx,.xls,.csv"
-                disabled={bulkUploading}
-                onChange={handleBulkFileUpload}
-                className="hidden"
-              />
-            </label>
-
-            {bulkSummary && (
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs space-y-2">
-                <div className="font-semibold text-slate-900">
-                  Import Summary: {bulkSummary.successRows} / {bulkSummary.totalRows} rows imported ·{' '}
-                  {bulkSummary.failedRows} failed
+              {submitModalForm.fields.map((fld) => (
+                <div key={fld.fieldKey}>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    {fld.label} {fld.isRequired ? '*' : ''}
+                  </label>
+                  {fld.fieldType === 'SELECT' || fld.fieldType === 'RADIO' ? (
+                    <select
+                      required={fld.isRequired}
+                      value={submitValues[fld.fieldKey] ?? ''}
+                      onChange={(e) =>
+                        setSubmitValues((prev) => ({ ...prev, [fld.fieldKey]: e.target.value }))
+                      }
+                      className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950"
+                    >
+                      <option value="">Select...</option>
+                      {(fld.optionsJson ?? []).map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  ) : fld.fieldType === 'CHECKBOX' ? (
+                    <select
+                      value={submitValues[fld.fieldKey] ?? 'false'}
+                      onChange={(e) =>
+                        setSubmitValues((prev) => ({ ...prev, [fld.fieldKey]: e.target.value }))
+                      }
+                      className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950"
+                    >
+                      <option value="false">No</option>
+                      <option value="true">Yes</option>
+                    </select>
+                  ) : fld.fieldType === 'TEXTAREA' ? (
+                    <textarea
+                      rows={3}
+                      required={fld.isRequired}
+                      value={submitValues[fld.fieldKey] ?? ''}
+                      onChange={(e) =>
+                        setSubmitValues((prev) => ({ ...prev, [fld.fieldKey]: e.target.value }))
+                      }
+                      className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm text-emerald-950"
+                    />
+                  ) : fld.fieldType === 'DATE' ? (
+                    <DateInputDDMMYYYY
+                      required={fld.isRequired}
+                      aria-label={fld.label}
+                      value={submitValues[fld.fieldKey] ?? ''}
+                      onChange={(iso) =>
+                        setSubmitValues((prev) => ({ ...prev, [fld.fieldKey]: iso }))
+                      }
+                      className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950"
+                    />
+                  ) : (
+                    <input
+                      type={
+                        fld.fieldType === 'NUMBER' || fld.fieldType === 'DECIMAL'
+                          ? 'number'
+                          : 'text'
+                      }
+                      step={fld.fieldType === 'DECIMAL' ? 'any' : undefined}
+                      required={fld.isRequired}
+                      value={submitValues[fld.fieldKey] ?? ''}
+                      onChange={(e) =>
+                        setSubmitValues((prev) => ({ ...prev, [fld.fieldKey]: e.target.value }))
+                      }
+                      className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm text-emerald-950"
+                    />
+                  )}
                 </div>
-                {bulkSummary.errors.length > 0 && (
-                  <ul className="max-h-32 overflow-y-auto space-y-1 text-red-700">
-                    {bulkSummary.errors.map((e, i) => (
-                      <li key={i}>
-                        Row {e.rowNumber}: {e.message}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-          </div>
+              ))}
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-emerald-100 pt-3">
+              <button
+                type="button"
+                onClick={() => setSubmitModalForm(null)}
+                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                {t('common.cancel', 'Cancel')}
+              </button>
+              <button
+                type="submit"
+                disabled={submittingEntry}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-60"
+              >
+                {submittingEntry && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {t('common.save', 'Save Submission')}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

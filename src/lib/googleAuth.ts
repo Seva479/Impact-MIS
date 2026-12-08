@@ -1,14 +1,9 @@
-import { initializeApp, getApps } from 'firebase/app';
 import {
-  getAuth,
   GoogleAuthProvider,
   signInWithPopup,
   signOut,
 } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
-
-const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
-const auth = getAuth(app);
+import { auth } from './firebase';
 
 const SUPER_ADMIN_GOOGLE_SCOPES = [
   'https://www.googleapis.com/auth/userinfo.email',

@@ -16,7 +16,7 @@ import {
   Languages,
 } from 'lucide-react';
 import { FINANCE_ROLES, LEADERSHIP_ROLES, type AuthUser } from '../../types/mis';
-import { useI18n } from '../../lib/i18n';
+import { useI18n, type AppLang } from '../../lib/i18n';
 import { PWAInstallButton } from '../pwa/PWAInstallButton';
 
 export type AppRoute =
@@ -122,7 +122,7 @@ export const Sidebar: React.FC<{
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }> = ({ user, activeRoute, onNavigate, onLogout, mobileOpen, onCloseMobile }) => {
-  const { lang, setLang, t } = useI18n();
+  const { lang, setLang, t, languages } = useI18n();
   const visibleItems = NAV_ITEMS.filter((i) => i.visible(user));
 
   const sidebarBody = (
@@ -161,44 +161,24 @@ export const Sidebar: React.FC<{
         </button>
       </div>
 
-      {/* Multilingual Toggle (English / Marathi) */}
+      {/* Multilingual Selector (All 13 Indian Languages + English) */}
       <div className="px-4 pt-3 pb-1">
-        <div
-          role="group"
-          aria-label="Language switcher"
-          className="flex items-center justify-between gap-2 rounded-xl bg-emerald-900/60 border border-emerald-800/80 p-1"
-        >
-          <span className="inline-flex items-center gap-1.5 pl-2 text-[11px] font-medium text-emerald-300 whitespace-nowrap">
-            <Languages className="h-3.5 w-3.5" />
-            {lang === 'mr' ? 'भाषा' : 'Lang'}
-          </span>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setLang('en')}
-              aria-pressed={lang === 'en'}
-              className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
-                lang === 'en'
-                  ? 'bg-emerald-400 text-emerald-950'
-                  : 'text-emerald-200 hover:text-white'
-              }`}
-            >
-              EN
-            </button>
-            <button
-              type="button"
-              onClick={() => setLang('mr')}
-              aria-pressed={lang === 'mr'}
-              className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
-                lang === 'mr'
-                  ? 'bg-emerald-400 text-emerald-950'
-                  : 'text-emerald-200 hover:text-white'
-              }`}
-            >
-              मराठी
-            </button>
-          </div>
-        </div>
+        <label className="flex items-center gap-2 rounded-xl bg-emerald-900/70 border border-emerald-800/80 px-2.5 py-1.5">
+          <Languages className="h-4 w-4 shrink-0 text-emerald-300" aria-hidden="true" />
+          <span className="sr-only">{t('common.language', 'Language')}</span>
+          <select
+            aria-label={t('common.language', 'Language')}
+            value={lang}
+            onChange={(e) => setLang(e.target.value as AppLang)}
+            className="w-full bg-transparent text-xs font-semibold text-emerald-50 focus:outline-none cursor-pointer"
+          >
+            {languages.map((opt) => (
+              <option key={opt.code} value={opt.code} className="bg-emerald-950 text-white">
+                {opt.nativeName} ({opt.name})
+              </option>
+            ))}
+          </select>
+        </label>
       </div>
 
       <nav aria-label="Primary navigation" className="flex-1 space-y-1 overflow-y-auto p-3">

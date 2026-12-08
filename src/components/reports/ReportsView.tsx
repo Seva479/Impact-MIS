@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import * as XLSX from 'xlsx';
+import { formatDateDDMMYYYY } from '../../utils/dateFormat';
+import { DateInputDDMMYYYY } from '../common/DateInputDDMMYYYY';
 import {
   Bar,
   BarChart,
@@ -38,7 +40,16 @@ import { apiFetch } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
 import { buildSafeCsv } from '../../utils/dynamicEngine';
 import { parseMarkdownToStructuredBlocks } from '../../utils/misLogic';
-import type { AnalyticalReport, AuthUser, ScheduledReport } from '../../types/mis';
+import { CustomFormReportsPanel } from './CustomFormReportsPanel';
+import { UcPreviewModal } from '../finance/UcPreviewModal';
+import type { AppRoute } from '../layout/Sidebar';
+import type {
+  AnalyticalReport,
+  AuthUser,
+  FinancialTransaction,
+  GrantConfig,
+  ScheduledReport,
+} from '../../types/mis';
 
 interface CatalogItem {
   key: string;
@@ -285,12 +296,13 @@ const ReportLeafletMap: React.FC<{
   );
 };
 
-export const ReportsView: React.FC<{ user: AuthUser; initialReportKey?: string }> = ({
-  user,
-  initialReportKey,
-}) => {
+export const ReportsView: React.FC<{
+  user: AuthUser;
+  initialReportKey?: string;
+  onNavigate?: (route: AppRoute) => void;
+}> = ({ user, initialReportKey, onNavigate }) => {
   const { lang, t } = useI18n();
-  const [hubMode, setHubMode] = useState<'explorer' | 'saved'>('explorer');
+  const [hubMode, setHubMode] = useState<'explorer' | 'custom-forms' | 'saved'>('explorer');
 
   // Module 4 Dynamic Report Catalog & Dataset
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
@@ -344,6 +356,30 @@ export const ReportsView: React.FC<{ user: AuthUser; initialReportKey?: string }
 
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // UC (Utilization Certificate) 6-sheet Excel Preview Modal for Finance Report
+  const [ucModalOpen, setUcModalOpen] = useState(false);
+  const [ucLoading, setUcLoading] = useState(false);
+  const [ucGrants, setUcGrants] = useState<GrantConfig[]>([]);
+  const [ucTransactions, setUcTransactions] = useState<FinancialTransaction[]>([]);
+
+  async function handleOpenUcPreview() {
+    setUcLoading(true);
+    setError(null);
+    try {
+      const [sRes, fRes] = await Promise.all([
+        apiFetch<{ grants: GrantConfig[] }>('/api/default-forms/expenditure'),
+        apiFetch<{ transactions: FinancialTransaction[] }>('/api/finance?projectId=ALL'),
+      ]);
+      setUcGrants(sRes.grants ?? []);
+      setUcTransactions(fRes.transactions ?? []);
+      setUcModalOpen(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load finance data for UC report');
+    } finally {
+      setUcLoading(false);
+    }
+  }
 
   useEffect(() => {
     if (initialReportKey) {
@@ -646,6 +682,17 @@ export const ReportsView: React.FC<{ user: AuthUser; initialReportKey?: string }
             </button>
             <button
               type="button"
+              onClick={() => setHubMode('custom-forms')}
+              className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                hubMode === 'custom-forms'
+                  ? 'bg-emerald-500 text-emerald-950'
+                  : 'text-emerald-100 hover:text-white'
+              }`}
+            >
+              {t('reports.customFormReports', 'Custom Form Reports')} ({customFormItems.length})
+            </button>
+            <button
+              type="button"
               onClick={() => setHubMode('saved')}
               className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                 hubMode === 'saved'
@@ -804,18 +851,19 @@ export const ReportsView: React.FC<{ user: AuthUser; initialReportKey?: string }
               </div>
 
               <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4">
-                <input
-                  type="date"
+                <DateInputDDMMYYYY
                   aria-label="Filter Start Date"
+                  placeholder="From (DD/MM/YYYY)"
                   value={filters.startDate}
-                  onChange={(e) => setFilters({ ...filters, startDate: e.target.value })}
+                  onChange={(iso) => setFilters({ ...filters, startDate: iso })}
                   className="rounded-xl border border-emerald-200 bg-white px-2.5 py-1.5 text-xs text-emerald-950"
                 />
-                <input
-                  type="date"
+                <DateInputDDMMYYYY
                   aria-label="Filter End Date"
+                  placeholder="To (DD/MM/YYYY)"
+                  min={filters.startDate || undefined}
                   value={filters.endDate}
-                  onChange={(e) => setFilters({ ...filters, endDate: e.target.value })}
+                  onChange={(iso) => setFilters({ ...filters, endDate: iso })}
                   className="rounded-xl border border-emerald-200 bg-white px-2.5 py-1.5 text-xs text-emerald-950"
                 />
                 <select
@@ -988,6 +1036,21 @@ export const ReportsView: React.FC<{ user: AuthUser; initialReportKey?: string }
                   {/* Export & AI Action Strip */}
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-emerald-50 pt-3">
                     <div className="flex flex-wrap items-center gap-2">
+                      {dataset.reportKey === 'module2_finance' && (
+                        <button
+                          type="button"
+                          disabled={ucLoading}
+                          onClick={handleOpenUcPreview}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap transition-colors"
+                        >
+                          {ucLoading ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-300" />
+                          )}
+                          {t('finance.downloadUc', 'Download UC')}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={handleDownloadDataSheet}
@@ -1245,6 +1308,8 @@ export const ReportsView: React.FC<{ user: AuthUser; initialReportKey?: string }
             )}
           </div>
         </div>
+      ) : hubMode === 'custom-forms' ? (
+        <CustomFormReportsPanel user={user} onNavigate={onNavigate} />
       ) : (
         /* Saved Executive AI Briefs Tab */
         <div className="space-y-5">
@@ -1294,7 +1359,7 @@ export const ReportsView: React.FC<{ user: AuthUser; initialReportKey?: string }
                   >
                     <div className="text-sm font-bold text-emerald-950">{r.title}</div>
                     <div className="mt-1 text-xs text-slate-500">
-                      {r.generatedByName} · {(r.createdAt ?? '').slice(0, 10)}
+                      {r.generatedByName} · {formatDateDDMMYYYY(r.createdAt)}
                     </div>
                   </button>
                 ))
@@ -1309,7 +1374,7 @@ export const ReportsView: React.FC<{ user: AuthUser; initialReportKey?: string }
                       <h2 className="text-xl font-bold text-emerald-950">{selectedBrief.title}</h2>
                       <p className="text-xs text-slate-500 mt-1">
                         Prepared by {selectedBrief.generatedByName} on{' '}
-                        {(selectedBrief.createdAt ?? '').slice(0, 10)}
+                        {formatDateDDMMYYYY(selectedBrief.createdAt)}
                       </p>
                     </div>
                     <button
@@ -1458,7 +1523,7 @@ export const ReportsView: React.FC<{ user: AuthUser; initialReportKey?: string }
                         </div>
                         <div className="text-[11px] text-emerald-700 flex items-center gap-1">
                           <Calendar className="h-3 w-3" />
-                          Next run: {s.nextRunAt.slice(0, 10)}
+                          Next run: {formatDateDDMMYYYY(s.nextRunAt)}
                         </div>
                       </div>
                       <button
@@ -1477,6 +1542,14 @@ export const ReportsView: React.FC<{ user: AuthUser; initialReportKey?: string }
           </div>
         </div>
       )}
+      <UcPreviewModal
+        open={ucModalOpen}
+        onClose={() => setUcModalOpen(false)}
+        user={user}
+        grants={ucGrants}
+        transactions={ucTransactions}
+        initialGrantId={filters.grantId !== 'ALL' ? filters.grantId : undefined}
+      />
     </div>
   );
 };

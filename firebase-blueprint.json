@@ -1,0 +1,191 @@
+{
+  "entities": {
+    "Ngo": {
+      "title": "Ngo",
+      "description": "An onboarded NGO tenant organization persisted in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 80, "pattern": "^[a-z0-9\\-]+$" },
+        "registrationNumber": { "type": "string", "maxLength": 100 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "district": { "type": "string", "maxLength": 100 },
+        "state": { "type": "string", "maxLength": 100 },
+        "mission": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"] },
+        "subscriptionTier": { "type": "string", "enum": ["STANDARD", "ENTERPRISE"] },
+        "adminFullName": { "type": "string", "maxLength": 120 },
+        "adminEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "slug", "email", "status", "subscriptionTier", "ownerId", "createdAt", "updatedAt"]
+    },
+    "CustomForm": {
+      "title": "CustomForm",
+      "description": "A user-created custom form schema with fields definition.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ngoId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ngoName": { "type": "string", "maxLength": 160 },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectName": { "type": "string", "maxLength": 160 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 180 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "fields": { "type": "array", "description": "Bounded list of up to 50 form field definitions." },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ngoId", "title", "fields", "ownerId", "createdAt", "updatedAt"]
+    },
+    "CustomFormSubmission": {
+      "title": "CustomFormSubmission",
+      "description": "A submission recorded through a Custom Form or Bulk Excel Upload.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "formId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "formTitle": { "type": "string", "maxLength": 180 },
+        "ngoId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ngoName": { "type": "string", "maxLength": 160 },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectName": { "type": "string", "maxLength": 160 },
+        "submittedAt": { "type": "string", "maxLength": 40 },
+        "fields": { "type": "object", "description": "Key-value map of submitted custom field responses." },
+        "source": { "type": "string", "enum": ["form_submission", "excel_upload"] },
+        "uploadedBy": { "type": "string", "maxLength": 160 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "formId", "ngoId", "submittedAt", "fields", "source", "ownerId", "createdAt"]
+    },
+    "Grant": {
+      "title": "Grant",
+      "description": "A grant allocation record with UC metadata and financial reconciliation fields.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ngoId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ngoName": { "type": "string", "maxLength": 160 },
+        "grantCode": { "type": "string", "maxLength": 80 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 180 },
+        "donorName": { "type": "string", "maxLength": 160 },
+        "theme": { "type": "string", "maxLength": 120 },
+        "budgetHead": { "type": "string", "maxLength": 120 },
+        "fundType": { "type": "string", "enum": ["RESTRICTED", "UNRESTRICTED"] },
+        "sanctionedAmount": { "type": "number" },
+        "periodStart": { "type": "string", "maxLength": 30 },
+        "periodEnd": { "type": "string", "maxLength": 30 },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "openingBalance": { "type": "number" },
+        "interestEarned": { "type": "number" },
+        "cashInHand": { "type": "number" },
+        "cashAtBank": { "type": "number" },
+        "fixedDeposits": { "type": "number" },
+        "advances": { "type": "number" },
+        "othersPayables": { "type": "number" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ngoId", "name", "donorName", "fundType", "sanctionedAmount", "periodStart", "periodEnd", "ownerId", "createdAt", "updatedAt"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "A grant expenditure line item for finance tracking and UC generation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ngoId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "grantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "maxLength": 120 },
+        "ucCategory": { "type": "string", "enum": ["SALARY_PROGRAM", "SALARY_ADMIN", "CAPEX", "TRAVEL", "PROGRAM", "ADMIN"] },
+        "amount": { "type": "number" },
+        "transactionDate": { "type": "string", "maxLength": 30 },
+        "voucherNumber": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["DRAFT", "SUBMITTED", "APPROVED", "PAID", "REJECTED"] },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ngoId", "grantId", "category", "amount", "transactionDate", "status", "ownerId", "createdAt"]
+    },
+    "FundRelease": {
+      "title": "FundRelease",
+      "description": "A donor tranche / fund release record linked to a grant.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ngoId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "grantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "amount": { "type": "number" },
+        "releaseDate": { "type": "string", "maxLength": 30 },
+        "trancheLabel": { "type": "string", "maxLength": 100 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ngoId", "grantId", "amount", "releaseDate", "ownerId", "createdAt"]
+    },
+    "UserPreference": {
+      "title": "UserPreference",
+      "description": "Per-user persisted UI preferences including preferred Indian language.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "language": { "type": "string", "enum": ["en", "hi", "mr", "bn", "te", "ta", "gu", "kn", "ml", "or", "pa", "as", "ur"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "language", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted admin allowlist document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/ngos/{ngoId}": {
+      "schema": { "$ref": "#/entities/Ngo" },
+      "description": "Stores all onboarded NGO tenant organizations."
+    },
+    "/custom_forms/{formId}": {
+      "schema": { "$ref": "#/entities/CustomForm" },
+      "description": "Stores custom form templates created by NGOs."
+    },
+    "/custom_form_submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/CustomFormSubmission" },
+      "description": "Stores all custom form submissions and bulk Excel uploads."
+    },
+    "/grants/{grantId}": {
+      "schema": { "$ref": "#/entities/Grant" },
+      "description": "Stores grant allocations and UC reconciliation details."
+    },
+    "/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "Stores grant expense transactions for UC computation."
+    },
+    "/fund_releases/{releaseId}": {
+      "schema": { "$ref": "#/entities/FundRelease" },
+      "description": "Stores grant tranche disbursements."
+    },
+    "/user_preferences/{userId}": {
+      "schema": { "$ref": "#/entities/UserPreference" },
+      "description": "Stores private per-user language preference."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted administrator lookup collection."
+    }
+  }
+}

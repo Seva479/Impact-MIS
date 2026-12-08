@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
+  FileSpreadsheet,
   FileText,
   Landmark,
   Loader2,
@@ -13,9 +14,14 @@ import {
   Upload,
 } from 'lucide-react';
 import { apiFetch, fileToBase64 } from '../../lib/api';
+import { saveGrantUcMetadataInFirestore } from '../../lib/firestoreService';
 import { useI18n } from '../../lib/i18n';
+import { UcPreviewModal } from './UcPreviewModal';
+import { DateInputDDMMYYYY } from '../common/DateInputDDMMYYYY';
+import { formatDateDDMMYYYY } from '../../utils/dateFormat';
 import type { GrantMetricsSummary } from '../../utils/dynamicEngine';
 import type {
+  AuthUser,
   FinancialTransaction,
   GrantConfig,
   Project,
@@ -37,9 +43,10 @@ interface ExpenditureSchema {
   workflowStages: string[];
 }
 
-export const FinanceView: React.FC = () => {
+export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const { t } = useI18n();
   const [subTab, setSubTab] = useState<'entry' | 'grants' | 'ledger'>('entry');
+  const [ucModalOpen, setUcModalOpen] = useState(false);
   const [schema, setSchema] = useState<ExpenditureSchema | null>(null);
   const [transactions, setTransactions] = useState<FinancialTransaction[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -202,7 +209,7 @@ export const FinanceView: React.FC = () => {
     setError(null);
     setNotice(null);
     try {
-      await apiFetch('/api/grants', {
+      const createdGrant = await apiFetch<{ grant?: { id: string }; id?: string }>('/api/grants', {
         method: 'POST',
         body: JSON.stringify({
           ...grantForm,
@@ -211,6 +218,23 @@ export const FinanceView: React.FC = () => {
           villageId: grantForm.villageId || null,
         }),
       });
+      try {
+        await saveGrantUcMetadataInFirestore({
+          id: createdGrant?.grant?.id || createdGrant?.id || `grt_${Date.now().toString(36)}`,
+          ngoId: user?.organizationId || 'org_workspace',
+          ngoName: user?.organizationName || 'Partner NGO',
+          name: grantForm.name,
+          donorName: grantForm.donorName,
+          budgetHead: grantForm.budgetHead,
+          fundType: grantForm.fundType,
+          sanctionedAmount: Number(grantForm.sanctionedAmount) || 0,
+          periodStart: grantForm.periodStart,
+          periodEnd: grantForm.periodEnd,
+          projectId: grantForm.projectId || 'general',
+        });
+      } catch {
+        // Non-fatal if user is on local NGO staff session
+      }
       setGrantForm({
         name: '',
         donorName: '',
@@ -253,7 +277,7 @@ export const FinanceView: React.FC = () => {
 
   function handleExportExcel() {
     const rows = visibleTransactions.map((item) => ({
-      Date: item.transactionDate,
+      Date: formatDateDDMMYYYY(item.transactionDate),
       Grant: item.grantName ?? item.vendorOrDonor ?? 'Direct',
       'Budget Head': item.budgetHead ?? item.category,
       'Fund Type': item.fundType ?? 'RESTRICTED',
@@ -282,15 +306,25 @@ export const FinanceView: React.FC = () => {
           <p className="text-sm text-emerald-200/90 mt-0.5">{t('finance.subtitle')}</p>
         </div>
 
-        <button
-          type="button"
-          disabled={visibleTransactions.length === 0}
-          onClick={handleExportExcel}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-emerald-950 hover:bg-emerald-400 disabled:opacity-50 whitespace-nowrap transition-colors"
-        >
-          <Download className="h-3.5 w-3.5" />
-          {t('common.exportExcel')}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setUcModalOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/70 bg-emerald-800 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 whitespace-nowrap transition-colors"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-300" />
+            {t('finance.downloadUc', 'Download UC')}
+          </button>
+          <button
+            type="button"
+            disabled={visibleTransactions.length === 0}
+            onClick={handleExportExcel}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-emerald-950 hover:bg-emerald-400 disabled:opacity-50 whitespace-nowrap transition-colors"
+          >
+            <Download className="h-3.5 w-3.5" />
+            {t('common.exportExcel')}
+          </button>
+        </div>
       </div>
 
       {/* Live Auto-Computed Financial KPI Strip */}
@@ -488,7 +522,7 @@ export const FinanceView: React.FC = () => {
               <div className="flex flex-wrap justify-between text-[11px] text-slate-600 tabular-nums">
                 <span>Balance: ₹{selectedGrant.balanceAmount.toLocaleString('en-IN')}</span>
                 <span>
-                  Grant Period: {selectedGrant.periodStart} → {selectedGrant.periodEnd}
+                  Grant Period: {formatDateDDMMYYYY(selectedGrant.periodStart)} → {formatDateDDMMYYYY(selectedGrant.periodEnd)}
                 </span>
               </div>
             </div>
@@ -552,13 +586,13 @@ export const FinanceView: React.FC = () => {
               <label htmlFor="exp-date" className="text-xs font-semibold text-slate-700">
                 Date *
               </label>
-              <input
+              <DateInputDDMMYYYY
                 id="exp-date"
-                type="date"
                 required
+                aria-label="Expenditure Date"
                 value={expForm.transactionDate}
-                onChange={(e) => setExpForm({ ...expForm, transactionDate: e.target.value })}
-                className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 py-2 text-sm tabular-nums"
+                onChange={(iso) => setExpForm({ ...expForm, transactionDate: iso })}
+                className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
               />
             </div>
 
@@ -779,19 +813,20 @@ export const FinanceView: React.FC = () => {
                   </option>
                 ))}
               </select>
-              <input
-                type="date"
+              <DateInputDDMMYYYY
                 aria-label="Grant Period Start"
+                placeholder="Start (DD/MM/YYYY)"
                 value={grantForm.periodStart}
-                onChange={(e) => setGrantForm({ ...grantForm, periodStart: e.target.value })}
-                className="rounded-xl border border-slate-300 px-3 py-2 text-sm tabular-nums"
+                onChange={(iso) => setGrantForm({ ...grantForm, periodStart: iso })}
+                className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
               />
-              <input
-                type="date"
+              <DateInputDDMMYYYY
                 aria-label="Grant Period End"
+                placeholder="End (DD/MM/YYYY)"
+                min={grantForm.periodStart || undefined}
                 value={grantForm.periodEnd}
-                onChange={(e) => setGrantForm({ ...grantForm, periodEnd: e.target.value })}
-                className="rounded-xl border border-slate-300 px-3 py-2 text-sm tabular-nums"
+                onChange={(iso) => setGrantForm({ ...grantForm, periodEnd: iso })}
+                className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
               />
               <div className="md:col-span-2 flex justify-end">
                 <button
@@ -825,7 +860,7 @@ export const FinanceView: React.FC = () => {
                     <td className="px-4 py-3">
                       <div className="font-semibold text-emerald-950">{g.name}</div>
                       <div className="text-xs text-slate-500">
-                        {g.donorName} · {g.periodStart} → {g.periodEnd}
+                        {g.donorName} · {formatDateDDMMYYYY(g.periodStart)} → {formatDateDDMMYYYY(g.periodEnd)}
                       </div>
                     </td>
                     <td className="px-4 py-3 text-xs">
@@ -902,7 +937,7 @@ export const FinanceView: React.FC = () => {
                   <tr key={tx.id} className="hover:bg-emerald-50/30">
                     <td className="px-4 py-3">
                       <div className="tabular-nums text-xs font-medium text-slate-900">
-                        {tx.transactionDate}
+                        {formatDateDDMMYYYY(tx.transactionDate)}
                       </div>
                       <div className="font-mono text-[11px] text-slate-500">
                         {tx.voucherNumber || '—'}
@@ -971,6 +1006,15 @@ export const FinanceView: React.FC = () => {
           </div>
         </div>
       )}
+
+      <UcPreviewModal
+        open={ucModalOpen}
+        onClose={() => setUcModalOpen(false)}
+        user={user}
+        grants={schema?.grants ?? []}
+        transactions={transactions}
+        initialGrantId={expForm.grantId || undefined}
+      />
     </div>
   );
 };

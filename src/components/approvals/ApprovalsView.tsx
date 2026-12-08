@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Edit3, Loader2, RotateCcw, X } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
+import { formatDateDDMMYYYY } from '../../utils/dateFormat';
 import type { FormSubmission } from '../../types/mis';
 
 export const ApprovalsView: React.FC = () => {
@@ -125,7 +126,7 @@ export const ApprovalsView: React.FC = () => {
                     <td className="px-4 py-3">
                       <div className="text-slate-800">{s.submittedByName}</div>
                       <div className="text-xs tabular-nums text-slate-500">
-                        {s.collectedAt.slice(0, 10)}
+                        {formatDateDDMMYYYY(s.collectedAt)}
                       </div>
                     </td>
                     <td className="px-4 py-3 text-right tabular-nums font-semibold text-slate-900">
@@ -160,7 +161,7 @@ export const ApprovalsView: React.FC = () => {
                 <h2 className="text-lg font-bold text-slate-900">{inspecting.formTitle}</h2>
                 <p className="text-xs text-slate-500">
                   {inspecting.submittedByName} · {inspecting.villageName ?? 'No Village'} ·{' '}
-                  {inspecting.collectedAt.slice(0, 10)}
+                  {formatDateDDMMYYYY(inspecting.collectedAt)}
                 </p>
               </div>
               <button

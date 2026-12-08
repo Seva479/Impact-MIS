@@ -2,12 +2,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import express from 'express';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import {
+  clearSessionCookie,
   createAuthMiddlewares,
   hashPassword,
+  parseSessionCookie,
+  revokeSessionToken,
+  setSessionCookie,
   signSessionToken,
+  touchSessionToken,
   verifyPassword,
+  verifySessionToken,
   type AuthedRequest,
 } from './auth';
 import {
@@ -203,6 +209,7 @@ apiRouter.post('/auth/login', (req, res) => {
   }
 
   const token = signSessionToken(user);
+  setSessionCookie(req, res, token);
   res.json({ token, user });
 });
 
@@ -271,6 +278,7 @@ apiRouter.post('/auth/google-super-admin', async (req, res) => {
     ).run(uid('aud'), user.id, user.id, JSON.stringify({ email }), new Date().toISOString());
 
     const token = signSessionToken(user);
+    setSessionCookie(req, res, token);
     res.json({ token, user });
   } catch (err) {
     console.error('Google Super Admin auth error:', err);
@@ -336,8 +344,153 @@ apiRouter.post(
   }
 );
 
+function readFirebaseWebApiKey(): string | null {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { apiKey?: unknown };
+      if (typeof parsed.apiKey === 'string' && parsed.apiKey.trim()) {
+        return parsed.apiKey.trim();
+      }
+    }
+  } catch {
+    // ignore config read error
+  }
+  const envKey = process.env.FIREBASE_WEB_API_KEY?.trim();
+  return envKey || null;
+}
+
+apiRouter.post('/auth/firebase-super-admin-refresh', async (req, res) => {
+  const authHeader = req.headers.authorization;
+  const idToken =
+    authHeader && authHeader.startsWith('Bearer ')
+      ? authHeader.slice('Bearer '.length).trim()
+      : '';
+  if (!idToken) {
+    res.status(401).json({ error: 'Missing Firebase ID token' });
+    return;
+  }
+
+  const apiKey = readFirebaseWebApiKey();
+  if (!apiKey) {
+    res.status(503).json({ error: 'Firebase verification is not configured on this server.' });
+    return;
+  }
+
+  try {
+    const verifyRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!verifyRes.ok) {
+      res.status(401).json({ error: 'Firebase session verification failed' });
+      return;
+    }
+
+    const body = (await verifyRes.json()) as {
+      users?: Array<{ email?: string; emailVerified?: boolean; displayName?: string }>;
+    };
+    const fbUser = body.users?.[0];
+    const email = String(fbUser?.email ?? '').trim().toLowerCase();
+    if (!email || fbUser?.emailVerified !== true) {
+      res.status(403).json({ error: 'Verified Google email is required for Super Admin access.' });
+      return;
+    }
+
+    const row = db
+      .prepare(
+        `SELECT id FROM users WHERE LOWER(email) = ? AND role = 'SUPER_ADMIN' AND is_active = 1`
+      )
+      .get(email) as { id: string } | undefined;
+
+    if (!row) {
+      res.status(403).json({ error: 'Google account is not authorized for Super Admin access.' });
+      return;
+    }
+
+    const user = loadActiveUserById(row.id);
+    if (!user) {
+      res.status(401).json({ error: 'Super Admin account unavailable' });
+      return;
+    }
+
+    const token = signSessionToken(user);
+    setSessionCookie(req, res, token);
+    res.json({ token, user });
+  } catch (err) {
+    console.error('Firebase Super Admin session recovery error:', err);
+    res.status(502).json({ error: 'Unable to refresh Google Super Admin session right now.' });
+  }
+});
+
+apiRouter.get('/auth/session', (req, res) => {
+  const header = req.headers.authorization;
+  const cookieToken = parseSessionCookie(req);
+  let token =
+    header && header.startsWith('Bearer ')
+      ? header.slice('Bearer '.length).trim()
+      : cookieToken;
+  let viaCookie = !(header && header.startsWith('Bearer '));
+
+  if (!token) {
+    res.json({ authenticated: false, user: null });
+    return;
+  }
+
+  let payload = verifySessionToken(token);
+  if (!payload && !viaCookie && cookieToken && cookieToken !== token) {
+    payload = verifySessionToken(cookieToken);
+    if (payload) {
+      token = cookieToken;
+      viaCookie = true;
+    }
+  }
+
+  if (!payload) {
+    clearSessionCookie(req, res);
+    res.json({ authenticated: false, user: null });
+    return;
+  }
+
+  const user = loadActiveUserById(payload.userId);
+  if (!user) {
+    clearSessionCookie(req, res);
+    res.json({ authenticated: false, user: null });
+    return;
+  }
+
+  // Slide session & cookie forward so active users never expire
+  touchSessionToken(req, res, token, payload, { viaCookie, force: true });
+  res.json({ authenticated: true, user, token });
+});
+
+apiRouter.post('/auth/refresh', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const token = req.authToken!;
+  const payload = req.authPayload!;
+  touchSessionToken(req, res, token, payload, { viaCookie: Boolean(req.authViaCookie), force: true });
+  res.json({ ok: true, user, token });
+});
+
 apiRouter.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
   res.json({ user: req.authUser });
+});
+
+apiRouter.post('/auth/logout', (req, res) => {
+  const header = req.headers.authorization;
+  if (header && header.startsWith('Bearer ')) {
+    revokeSessionToken(header.slice('Bearer '.length).trim());
+  }
+  const cookieToken = parseSessionCookie(req);
+  if (cookieToken) {
+    revokeSessionToken(cookieToken);
+  }
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
 });
 
 // ==========================================
@@ -427,7 +580,9 @@ apiRouter.post(
       return;
     }
 
-    const orgId = uid('org');
+    const requestedId = String(b.id ?? '').trim();
+    const orgId =
+      requestedId && /^[a-zA-Z0-9_-]{3,128}$/.test(requestedId) ? requestedId : uid('org');
     const adminId = uid('usr');
     const now = new Date().toISOString();
     const passwordHash = hashPassword(adminPassword);
@@ -482,25 +637,184 @@ apiRouter.post(
   }
 );
 
+apiRouter.post(
+  '/tenants/sync-from-firestore',
+  requireRole(['SUPER_ADMIN']),
+  (req: AuthedRequest, res) => {
+    const ngos = Array.isArray(req.body?.ngos) ? req.body.ngos.slice(0, 200) : [];
+    if (ngos.length === 0) {
+      res.json({ synced: 0 });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    let synced = 0;
+
+    db.exec('BEGIN');
+    try {
+      for (const raw of ngos) {
+        const item = (raw ?? {}) as Record<string, unknown>;
+        const id = String(item.id ?? '').trim();
+        const name = String(item.name ?? '').trim();
+        const slug = String(item.slug ?? '')
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/(^-|-$)/g, '');
+        const email = String(item.email ?? '').trim().toLowerCase();
+        if (!id || !/^[a-zA-Z0-9_-]{3,128}$/.test(id) || name.length < 2 || !slug || !email.includes('@')) {
+          continue;
+        }
+
+        const status = item.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+        const tier = ['STARTER', 'STANDARD', 'ENTERPRISE'].includes(String(item.subscriptionTier))
+          ? String(item.subscriptionTier)
+          : 'STANDARD';
+        const phone = item.phone ? String(item.phone).trim() : null;
+        const district = item.district ? String(item.district).trim() : null;
+        const state = item.state ? String(item.state).trim() : null;
+        const mission = item.mission ? String(item.mission).trim() : null;
+        const regNo = item.registrationNumber ? String(item.registrationNumber).trim() : null;
+
+        const existingById = db
+          .prepare(`SELECT id FROM organizations WHERE id = ?`)
+          .get(id) as { id: string } | undefined;
+
+        if (existingById) {
+          db.prepare(
+            `UPDATE organizations
+             SET name = ?, registration_number = ?, email = ?, phone = ?,
+                 district = ?, state = ?, mission = ?, status = ?, subscription_tier = ?
+             WHERE id = ?`
+          ).run(name, regNo, email, phone, district, state, mission, status, tier, id);
+        } else {
+          // Avoid unique slug clash if another org uses the same slug
+          const slugTaken = db
+            .prepare(`SELECT id FROM organizations WHERE slug = ?`)
+            .get(slug) as { id: string } | undefined;
+          const finalSlug = slugTaken ? `${slug}-${id.slice(-4).toLowerCase()}` : slug;
+
+          db.prepare(
+            `INSERT INTO organizations (id, name, slug, registration_number, email, phone, district, state, country, mission, status, subscription_tier, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'India', ?, ?, ?, ?)`
+          ).run(id, name, finalSlug, regNo, email, phone, district, state, mission, status, tier, now);
+          synced += 1;
+        }
+
+        // Ensure at least one NGO_ADMIN user exists in SQLite for Staff View / Impersonation / Credential Reset
+        const adminEmail = String(item.adminEmail ?? email).trim().toLowerCase();
+        const adminFullName = String(item.adminFullName ?? `${name} Admin`).trim() || `${name} Admin`;
+        const hasAdmin = db
+          .prepare(`SELECT id FROM users WHERE organization_id = ? AND role = 'NGO_ADMIN' LIMIT 1`)
+          .get(id);
+
+        if (!hasAdmin && adminEmail.includes('@')) {
+          const emailTaken = db
+            .prepare(`SELECT id FROM users WHERE LOWER(email) = ?`)
+            .get(adminEmail);
+          const effectiveEmail = emailTaken ? `admin+${id.slice(-6).toLowerCase()}@${adminEmail.split('@')[1]}` : adminEmail;
+          // Locked random password hash; Super Admin can impersonate immediately or set password via Reset Credentials
+          const lockedHash = hashPassword(crypto.randomBytes(32).toString('hex'));
+          db.prepare(
+            `INSERT INTO users (id, organization_id, email, password_hash, full_name, phone, role, designation, is_reporting_officer, is_active, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'NGO_ADMIN', 'NGO Administrator', 1, 1, ?)`
+          ).run(uid('usr'), id, effectiveEmail, lockedHash, adminFullName, phone, now);
+        }
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      console.error('Firestore tenant sync failed:', err);
+      res.status(500).json({ error: 'Failed to synchronize NGO tenants from Firestore' });
+      return;
+    }
+
+    res.json({ ok: true, synced });
+  }
+);
+
 apiRouter.patch(
   '/tenants/:id',
   requireRole(['SUPER_ADMIN']),
   (req: AuthedRequest, res) => {
     const { id } = req.params;
-    const status = String(req.body?.status ?? '');
-    if (!['ACTIVE', 'SUSPENDED', 'PENDING'].includes(status)) {
-      res.status(400).json({ error: 'Invalid organization status' });
-      return;
-    }
-
-    const existing = db.prepare(`SELECT id FROM organizations WHERE id = ?`).get(id);
+    const b = req.body ?? {};
+    const existing = db
+      .prepare(`SELECT * FROM organizations WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
     if (!existing) {
       res.status(404).json({ error: 'NGO not found' });
       return;
     }
 
-    db.prepare(`UPDATE organizations SET status = ? WHERE id = ?`).run(status, id);
-    res.json({ id, status });
+    const nextStatus =
+      b.status !== undefined ? String(b.status) : String(existing.status);
+    if (!['ACTIVE', 'SUSPENDED', 'PENDING'].includes(nextStatus)) {
+      res.status(400).json({ error: 'Invalid organization status' });
+      return;
+    }
+
+    const nextName =
+      b.name !== undefined ? String(b.name).trim() : String(existing.name);
+    const nextEmail =
+      b.email !== undefined ? String(b.email).trim().toLowerCase() : String(existing.email);
+    if (nextName.length < 2 || !nextEmail.includes('@')) {
+      res.status(400).json({ error: 'Valid NGO name and official email are required' });
+      return;
+    }
+
+    const nextTier =
+      b.subscriptionTier !== undefined &&
+      ['STARTER', 'STANDARD', 'ENTERPRISE'].includes(String(b.subscriptionTier))
+        ? String(b.subscriptionTier)
+        : String(existing.subscription_tier);
+
+    const nextPhone =
+      b.phone !== undefined ? (String(b.phone).trim() || null) : (existing.phone as string | null);
+    const nextRegNo =
+      b.registrationNumber !== undefined
+        ? (String(b.registrationNumber).trim() || null)
+        : (existing.registration_number as string | null);
+    const nextDistrict =
+      b.district !== undefined
+        ? (String(b.district).trim() || null)
+        : (existing.district as string | null);
+    const nextState =
+      b.state !== undefined ? (String(b.state).trim() || null) : (existing.state as string | null);
+    const nextMission =
+      b.mission !== undefined
+        ? (String(b.mission).trim() || null)
+        : (existing.mission as string | null);
+
+    db.prepare(
+      `UPDATE organizations
+       SET name = ?, email = ?, phone = ?, registration_number = ?, district = ?, state = ?, mission = ?, status = ?, subscription_tier = ?
+       WHERE id = ?`
+    ).run(
+      nextName,
+      nextEmail,
+      nextPhone,
+      nextRegNo,
+      nextDistrict,
+      nextState,
+      nextMission,
+      nextStatus,
+      nextTier,
+      id
+    );
+
+    res.json({
+      id,
+      name: nextName,
+      email: nextEmail,
+      phone: nextPhone,
+      registrationNumber: nextRegNo,
+      district: nextDistrict,
+      state: nextState,
+      mission: nextMission,
+      status: nextStatus,
+      subscriptionTier: nextTier,
+    });
   }
 );
 
@@ -542,12 +856,15 @@ apiRouter.delete(
 
     db.exec('BEGIN');
     try {
-      // Delete leaf/dependent tables referencing users(id) before deleting users & organization
+      // Delete leaf/dependent tables referencing users(id), grants(id), targets(id), and projects(id) before deleting users & organization
+      db.prepare(`DELETE FROM daily_activity_entries WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM scheduled_reports WHERE organization_id = ?`).run(orgId);
       db.prepare(`DELETE FROM form_submissions WHERE organization_id = ?`).run(orgId);
       db.prepare(`DELETE FROM bulk_import_jobs WHERE organization_id = ?`).run(orgId);
       db.prepare(`DELETE FROM dashboard_widgets WHERE organization_id = ?`).run(orgId);
       db.prepare(`DELETE FROM form_templates WHERE organization_id = ?`).run(orgId);
       db.prepare(`DELETE FROM financial_transactions WHERE organization_id = ?`).run(orgId);
+      db.prepare(`DELETE FROM grants WHERE organization_id = ?`).run(orgId);
       db.prepare(`DELETE FROM analytical_reports WHERE organization_id = ?`).run(orgId);
       db.prepare(`DELETE FROM targets WHERE organization_id = ?`).run(orgId);
       db.prepare(`DELETE FROM user_assignments WHERE organization_id = ?`).run(orgId);
@@ -1131,6 +1448,14 @@ apiRouter.post(
       res.status(400).json({ error: 'Invalid project' });
       return;
     }
+    if (districtId && !db.prepare(`SELECT id FROM districts WHERE id = ? AND organization_id = ?`).get(districtId, orgId)) {
+      res.status(400).json({ error: 'Invalid district' });
+      return;
+    }
+    if (talukaId && !db.prepare(`SELECT id FROM talukas WHERE id = ? AND organization_id = ?`).get(talukaId, orgId)) {
+      res.status(400).json({ error: 'Invalid taluka' });
+      return;
+    }
     if (villageId && !db.prepare(`SELECT id FROM villages WHERE id = ? AND organization_id = ?`).get(villageId, orgId)) {
       res.status(400).json({ error: 'Invalid village' });
       return;
@@ -1354,6 +1679,11 @@ apiRouter.post(
     const code = String(b.code ?? '').trim().toUpperCase();
     const name = String(b.name ?? '').trim();
 
+    if (!orgId || !db.prepare(`SELECT id FROM organizations WHERE id = ?`).get(orgId)) {
+      res.status(400).json({ error: 'Your NGO workspace was not found. Please sign in again.' });
+      return;
+    }
+
     if (code.length < 2 || name.length < 2) {
       res.status(400).json({ error: 'Project code and name are required' });
       return;
@@ -1366,6 +1696,13 @@ apiRouter.post(
       res.status(409).json({ error: 'Project code already exists' });
       return;
     }
+
+    const rawManagerId = b.managerId ? String(b.managerId).trim() : null;
+    const validManagerId =
+      rawManagerId &&
+      db.prepare(`SELECT id FROM users WHERE id = ? AND organization_id = ?`).get(rawManagerId, orgId)
+        ? rawManagerId
+        : null;
 
     const id = uid('prj');
     db.prepare(
@@ -1382,7 +1719,7 @@ apiRouter.post(
       String(b.startDate || new Date().toISOString().slice(0, 10)),
       b.endDate ? String(b.endDate) : null,
       Number(b.totalBudget ?? 0) || 0,
-      b.managerId ? String(b.managerId) : null,
+      validManagerId,
       new Date().toISOString()
     );
 
@@ -1410,26 +1747,45 @@ apiRouter.delete(
       return;
     }
 
-    const result = db
-      .prepare(`DELETE FROM projects WHERE id = ? AND organization_id = ?`)
-      .run(projectId, orgId);
+    db.exec('BEGIN');
+    try {
+      db.prepare(`DELETE FROM daily_activity_entries WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+      db.prepare(`DELETE FROM form_submissions WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+      db.prepare(`DELETE FROM bulk_import_jobs WHERE form_id IN (SELECT id FROM form_templates WHERE project_id = ? AND organization_id = ?)`).run(projectId, orgId);
+      db.prepare(`DELETE FROM dashboard_widgets WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+      db.prepare(`DELETE FROM form_templates WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+      db.prepare(`DELETE FROM financial_transactions WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+      db.prepare(`DELETE FROM grants WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+      db.prepare(`DELETE FROM targets WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+      db.prepare(`DELETE FROM user_assignments WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+      db.prepare(`DELETE FROM activities WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
 
-    if (result.changes === 0) {
-      res.status(404).json({ error: 'Project not found' });
-      return;
+      const result = db
+        .prepare(`DELETE FROM projects WHERE id = ? AND organization_id = ?`)
+        .run(projectId, orgId);
+
+      if (result.changes === 0) {
+        db.exec('ROLLBACK');
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+
+      db.prepare(
+        `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+         VALUES (?, ?, ?, 'PROJECT_DELETED', 'PROJECT', ?, ?, ?)`
+      ).run(
+        uid('aud'),
+        orgId,
+        req.authUser!.id,
+        projectId,
+        JSON.stringify({ code: existing.code, name: existing.name }),
+        new Date().toISOString()
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
     }
-
-    db.prepare(
-      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
-       VALUES (?, ?, ?, 'PROJECT_DELETED', 'PROJECT', ?, ?, ?)`
-    ).run(
-      uid('aud'),
-      orgId,
-      req.authUser!.id,
-      projectId,
-      JSON.stringify({ code: existing.code, name: existing.name }),
-      new Date().toISOString()
-    );
 
     res.json({ ok: true, id: projectId });
   }
@@ -1589,26 +1945,40 @@ apiRouter.delete(
       return;
     }
 
-    const result = db
-      .prepare(`DELETE FROM activities WHERE id = ? AND organization_id = ?`)
-      .run(activityId, orgId);
+    db.exec('BEGIN');
+    try {
+      db.prepare(`UPDATE daily_activity_entries SET activity_id = NULL WHERE activity_id = ? AND organization_id = ?`).run(activityId, orgId);
+      db.prepare(`UPDATE form_submissions SET activity_id = NULL WHERE activity_id = ? AND organization_id = ?`).run(activityId, orgId);
+      db.prepare(`UPDATE financial_transactions SET activity_id = NULL WHERE activity_id = ? AND organization_id = ?`).run(activityId, orgId);
+      db.prepare(`UPDATE form_templates SET activity_id = NULL WHERE activity_id = ? AND organization_id = ?`).run(activityId, orgId);
+      db.prepare(`UPDATE targets SET activity_id = NULL WHERE activity_id = ? AND organization_id = ?`).run(activityId, orgId);
 
-    if (result.changes === 0) {
-      res.status(404).json({ error: 'Activity not found' });
-      return;
+      const result = db
+        .prepare(`DELETE FROM activities WHERE id = ? AND organization_id = ?`)
+        .run(activityId, orgId);
+
+      if (result.changes === 0) {
+        db.exec('ROLLBACK');
+        res.status(404).json({ error: 'Activity not found' });
+        return;
+      }
+
+      db.prepare(
+        `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+         VALUES (?, ?, ?, 'ACTIVITY_DELETED', 'ACTIVITY', ?, ?, ?)`
+      ).run(
+        uid('aud'),
+        orgId,
+        req.authUser!.id,
+        activityId,
+        JSON.stringify({ projectId: existing.projectId, name: existing.name }),
+        new Date().toISOString()
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
     }
-
-    db.prepare(
-      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
-       VALUES (?, ?, ?, 'ACTIVITY_DELETED', 'ACTIVITY', ?, ?, ?)`
-    ).run(
-      uid('aud'),
-      orgId,
-      req.authUser!.id,
-      activityId,
-      JSON.stringify({ projectId: existing.projectId, name: existing.name }),
-      new Date().toISOString()
-    );
 
     res.json({ ok: true, id: activityId });
   }
@@ -1696,6 +2066,19 @@ apiRouter.post(
       ? String(b.geoLevel)
       : 'VILLAGE';
 
+    const rawActivityId = b.activityId ? String(b.activityId).trim() : null;
+    const validActivityId =
+      rawActivityId &&
+      db.prepare(`SELECT id FROM activities WHERE id = ? AND organization_id = ?`).get(rawActivityId, orgId)
+        ? rawActivityId
+        : null;
+    const rawVillageId = b.villageId ? String(b.villageId).trim() : null;
+    const validVillageId =
+      rawVillageId &&
+      db.prepare(`SELECT id FROM villages WHERE id = ? AND organization_id = ?`).get(rawVillageId, orgId)
+        ? rawVillageId
+        : null;
+
     const id = uid('tgt');
     db.prepare(
       `INSERT INTO targets (id, organization_id, project_id, activity_id, village_id, geo_level, level, title, unit, target_quantity, target_beneficiaries, period_start, period_end)
@@ -1704,8 +2087,8 @@ apiRouter.post(
       id,
       orgId,
       projectId,
-      b.activityId ? String(b.activityId) : null,
-      b.villageId ? String(b.villageId) : null,
+      validActivityId,
+      validVillageId,
       geoLevel,
       ['INPUT', 'ACTIVITY', 'OUTPUT', 'OUTCOME', 'IMPACT'].includes(String(b.level))
         ? String(b.level)
@@ -1843,6 +2226,16 @@ apiRouter.patch(
       return;
     }
 
+    if (
+      villageId &&
+      !db
+        .prepare(`SELECT id FROM villages WHERE id = ? AND organization_id = ?`)
+        .get(villageId, orgId)
+    ) {
+      res.status(400).json({ error: 'Selected village not found in this organization' });
+      return;
+    }
+
     db.prepare(
       `UPDATE targets
        SET project_id = ?, activity_id = ?, village_id = ?, geo_level = ?, level = ?, title = ?, unit = ?,
@@ -1877,6 +2270,355 @@ apiRouter.patch(
     );
 
     res.json({ ok: true, id: targetId });
+  }
+);
+
+apiRouter.post(
+  '/workspace/master-bulk-import',
+  requireRole(LEADERSHIP_ROLES),
+  (req: AuthedRequest, res) => {
+    const orgId = req.authUser?.organizationId;
+    if (!orgId || !db.prepare(`SELECT id FROM organizations WHERE id = ?`).get(orgId)) {
+      res.status(400).json({ error: 'Your NGO workspace was not found. Please sign in again.' });
+      return;
+    }
+
+    const b = req.body ?? {};
+    const projectsInput = Array.isArray(b.projects) ? b.projects.slice(0, 2000) : [];
+    const activitiesInput = Array.isArray(b.activities) ? b.activities.slice(0, 2000) : [];
+    const geographyInput = Array.isArray(b.geography) ? b.geography.slice(0, 2000) : [];
+    const targetsInput = Array.isArray(b.targets) ? b.targets.slice(0, 2000) : [];
+
+    if (
+      projectsInput.length === 0 &&
+      activitiesInput.length === 0 &&
+      geographyInput.length === 0 &&
+      targetsInput.length === 0
+    ) {
+      res.status(400).json({ error: 'No valid rows found in the uploaded file.' });
+      return;
+    }
+
+    const VALID_LEVELS = new Set(['INPUT', 'ACTIVITY', 'OUTPUT', 'OUTCOME', 'IMPACT']);
+    const VALID_GEO = new Set(['VILLAGE', 'TALUKA', 'DISTRICT', 'STATE']);
+    const now = new Date().toISOString();
+
+    const summary = {
+      projectsCreated: 0,
+      projectsSkipped: 0,
+      activitiesCreated: 0,
+      activitiesSkipped: 0,
+      districtsCreated: 0,
+      talukasCreated: 0,
+      villagesCreated: 0,
+      villagesSkipped: 0,
+      targetsCreated: 0,
+      targetsSkipped: 0,
+      errors: [] as { sheet: string; rowNumber: number; message: string }[],
+    };
+
+    db.exec('BEGIN');
+    try {
+      // Load existing lookup maps for this org
+      const projectByCode = new Map<string, string>();
+      const existingProjects = db
+        .prepare(`SELECT id, code FROM projects WHERE organization_id = ?`)
+        .all(orgId) as { id: string; code: string }[];
+      for (const p of existingProjects) {
+        projectByCode.set(p.code.trim().toUpperCase(), p.id);
+      }
+
+      // 1. Projects
+      for (let i = 0; i < projectsInput.length; i++) {
+        const row = projectsInput[i] as Record<string, unknown>;
+        const rowNumber = Number(row.rowNumber) || i + 2;
+        const code = String(row.code ?? '').trim().toUpperCase();
+        const name = String(row.name ?? '').trim();
+        if (code.length < 2 || name.length < 2) {
+          summary.errors.push({
+            sheet: 'Projects',
+            rowNumber,
+            message: 'Project Code and Project Name (min 2 chars) are required.',
+          });
+          continue;
+        }
+        if (projectByCode.has(code)) {
+          summary.projectsSkipped += 1;
+          continue;
+        }
+        const startDate = /^\d{4}-\d{2}-\d{2}$/.test(String(row.startDate ?? ''))
+          ? String(row.startDate)
+          : now.slice(0, 10);
+        const rawEnd = String(row.endDate ?? '').trim();
+        const endDate = /^\d{4}-\d{2}-\d{2}$/.test(rawEnd) && rawEnd >= startDate ? rawEnd : null;
+        const totalBudget = Math.max(0, Number(row.totalBudget ?? 0) || 0);
+        const id = uid('prj');
+        db.prepare(
+          `INSERT INTO projects (id, organization_id, code, name, description, sector, donor_name, start_date, end_date, total_budget, currency, status, manager_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', 'ACTIVE', NULL, ?)`
+        ).run(
+          id,
+          orgId,
+          code,
+          name,
+          row.description ? String(row.description).trim() : null,
+          row.sector ? String(row.sector).trim() : 'General',
+          row.donorName ? String(row.donorName).trim() : null,
+          startDate,
+          endDate,
+          totalBudget,
+          now
+        );
+        projectByCode.set(code, id);
+        summary.projectsCreated += 1;
+      }
+
+      // Build activity lookup map: `${projectId}::${lowerName}` -> activityId
+      const activityByKey = new Map<string, string>();
+      const existingActivities = db
+        .prepare(`SELECT id, project_id, name FROM activities WHERE organization_id = ?`)
+        .all(orgId) as { id: string; project_id: string; name: string }[];
+      for (const a of existingActivities) {
+        activityByKey.set(`${a.project_id}::${a.name.trim().toLowerCase()}`, a.id);
+      }
+
+      // 2. Activities
+      for (let i = 0; i < activitiesInput.length; i++) {
+        const row = activitiesInput[i] as Record<string, unknown>;
+        const rowNumber = Number(row.rowNumber) || i + 2;
+        const projectCode = String(row.projectCode ?? '').trim().toUpperCase();
+        const name = String(row.name ?? '').trim();
+        const projectId = projectByCode.get(projectCode);
+        if (!projectId) {
+          summary.errors.push({
+            sheet: 'Activities',
+            rowNumber,
+            message: `Project code "${projectCode || '(empty)'}" not found in workspace.`,
+          });
+          continue;
+        }
+        if (name.length < 2) {
+          summary.errors.push({
+            sheet: 'Activities',
+            rowNumber,
+            message: 'Activity Name (min 2 chars) is required.',
+          });
+          continue;
+        }
+        const key = `${projectId}::${name.toLowerCase()}`;
+        if (activityByKey.has(key)) {
+          summary.activitiesSkipped += 1;
+          continue;
+        }
+        const rawCat = String(row.category ?? 'OUTPUT').trim().toUpperCase();
+        const category = VALID_LEVELS.has(rawCat) ? rawCat : 'OUTPUT';
+        const id = uid('act');
+        db.prepare(
+          `INSERT INTO activities (id, organization_id, project_id, code, name, unit, category)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          id,
+          orgId,
+          projectId,
+          row.code ? String(row.code).trim().toUpperCase() : null,
+          name,
+          String(row.unit ?? 'Count').trim() || 'Count',
+          category
+        );
+        activityByKey.set(key, id);
+        summary.activitiesCreated += 1;
+      }
+
+      // Build geography lookup maps
+      const districtByName = new Map<string, string>();
+      for (const d of db
+        .prepare(`SELECT id, name FROM districts WHERE organization_id = ?`)
+        .all(orgId) as { id: string; name: string }[]) {
+        districtByName.set(d.name.trim().toLowerCase(), d.id);
+      }
+
+      const talukaByKey = new Map<string, string>();
+      for (const t of db
+        .prepare(`SELECT id, district_id, name FROM talukas WHERE organization_id = ?`)
+        .all(orgId) as { id: string; district_id: string; name: string }[]) {
+        talukaByKey.set(`${t.district_id}::${t.name.trim().toLowerCase()}`, t.id);
+      }
+
+      const villageByTalukaKey = new Map<string, string>();
+      const villageByName = new Map<string, string>();
+      for (const v of db
+        .prepare(`SELECT id, taluka_id, name FROM villages WHERE organization_id = ?`)
+        .all(orgId) as { id: string; taluka_id: string; name: string }[]) {
+        villageByTalukaKey.set(`${v.taluka_id}::${v.name.trim().toLowerCase()}`, v.id);
+        villageByName.set(v.name.trim().toLowerCase(), v.id);
+      }
+
+      // 3. Geography (District -> Taluka -> Village)
+      for (let i = 0; i < geographyInput.length; i++) {
+        const row = geographyInput[i] as Record<string, unknown>;
+        const rowNumber = Number(row.rowNumber) || i + 2;
+        const state = String(row.state ?? 'Maharashtra').trim() || 'Maharashtra';
+        const districtName = String(row.districtName ?? '').trim();
+        const talukaName = String(row.talukaName ?? '').trim();
+        const villageName = String(row.villageName ?? '').trim();
+
+        if (districtName.length < 2 || talukaName.length < 2 || villageName.length < 2) {
+          summary.errors.push({
+            sheet: 'Assigned Villages',
+            rowNumber,
+            message: 'District, Taluka, and Village names (min 2 chars each) are required.',
+          });
+          continue;
+        }
+
+        let districtId = districtByName.get(districtName.toLowerCase());
+        if (!districtId) {
+          districtId = uid('dist');
+          db.prepare(
+            `INSERT INTO districts (id, organization_id, name, state) VALUES (?, ?, ?, ?)`
+          ).run(districtId, orgId, districtName, state);
+          districtByName.set(districtName.toLowerCase(), districtId);
+          summary.districtsCreated += 1;
+        }
+
+        const talKey = `${districtId}::${talukaName.toLowerCase()}`;
+        let talukaId = talukaByKey.get(talKey);
+        if (!talukaId) {
+          talukaId = uid('tal');
+          db.prepare(
+            `INSERT INTO talukas (id, organization_id, district_id, name) VALUES (?, ?, ?, ?)`
+          ).run(talukaId, orgId, districtId, talukaName);
+          talukaByKey.set(talKey, talukaId);
+          summary.talukasCreated += 1;
+        }
+
+        const vilKey = `${talukaId}::${villageName.toLowerCase()}`;
+        if (villageByTalukaKey.has(vilKey)) {
+          summary.villagesSkipped += 1;
+          continue;
+        }
+
+        const lat =
+          row.latitude !== null && row.latitude !== undefined && Number.isFinite(Number(row.latitude))
+            ? Number(row.latitude)
+            : 18.45;
+        const lng =
+          row.longitude !== null && row.longitude !== undefined && Number.isFinite(Number(row.longitude))
+            ? Number(row.longitude)
+            : 73.75;
+        const pop =
+          row.population !== null && row.population !== undefined && Number.isFinite(Number(row.population))
+            ? Math.max(0, Math.round(Number(row.population)))
+            : null;
+        const hh =
+          row.totalHouseholds !== null &&
+          row.totalHouseholds !== undefined &&
+          Number.isFinite(Number(row.totalHouseholds))
+            ? Math.max(0, Math.round(Number(row.totalHouseholds)))
+            : null;
+
+        const villageId = uid('vil');
+        db.prepare(
+          `INSERT INTO villages (id, organization_id, district_id, taluka_id, name, latitude, longitude, population, total_households)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(villageId, orgId, districtId, talukaId, villageName, lat, lng, pop, hh);
+        villageByTalukaKey.set(vilKey, villageId);
+        villageByName.set(villageName.toLowerCase(), villageId);
+        summary.villagesCreated += 1;
+      }
+
+      // 4. Indicators & Targets
+      for (let i = 0; i < targetsInput.length; i++) {
+        const row = targetsInput[i] as Record<string, unknown>;
+        const rowNumber = Number(row.rowNumber) || i + 2;
+        const projectCode = String(row.projectCode ?? '').trim().toUpperCase();
+        const title = String(row.title ?? '').trim();
+        const projectId = projectByCode.get(projectCode);
+
+        if (!projectId) {
+          summary.errors.push({
+            sheet: 'Indicators & Targets',
+            rowNumber,
+            message: `Project code "${projectCode || '(empty)'}" not found in workspace.`,
+          });
+          continue;
+        }
+        if (title.length < 2) {
+          summary.errors.push({
+            sheet: 'Indicators & Targets',
+            rowNumber,
+            message: 'Indicator Title (min 2 chars) is required.',
+          });
+          continue;
+        }
+
+        const periodStart = /^\d{4}-\d{2}-\d{2}$/.test(String(row.periodStart ?? ''))
+          ? String(row.periodStart)
+          : '2026-04-01';
+        const periodEnd = /^\d{4}-\d{2}-\d{2}$/.test(String(row.periodEnd ?? ''))
+          ? String(row.periodEnd)
+          : '2027-03-31';
+        if (periodEnd < periodStart) {
+          summary.errors.push({
+            sheet: 'Indicators & Targets',
+            rowNumber,
+            message: `Period To (${periodEnd}) must be on or after Period From (${periodStart}).`,
+          });
+          continue;
+        }
+
+        const rawActName = row.activityName ? String(row.activityName).trim() : '';
+        const activityId = rawActName
+          ? (activityByKey.get(`${projectId}::${rawActName.toLowerCase()}`) ?? null)
+          : null;
+
+        const rawVillageName = row.villageName ? String(row.villageName).trim() : '';
+        const villageId = rawVillageName
+          ? (villageByName.get(rawVillageName.toLowerCase()) ?? null)
+          : null;
+
+        const rawLevel = String(row.level ?? 'OUTPUT').trim().toUpperCase();
+        const level = VALID_LEVELS.has(rawLevel) ? rawLevel : 'OUTPUT';
+        const rawGeo = String(row.geoLevel ?? 'VILLAGE').trim().toUpperCase();
+        const geoLevel = VALID_GEO.has(rawGeo) ? rawGeo : 'VILLAGE';
+        const unit = String(row.unit ?? 'Beneficiaries').trim() || 'Beneficiaries';
+        const targetQuantity = Math.max(0, Number(row.targetQuantity ?? 0) || 0);
+        const targetBeneficiaries = Math.max(0, Math.round(Number(row.targetBeneficiaries ?? 0) || 0));
+
+        const targetId = uid('tgt');
+        db.prepare(
+          `INSERT INTO targets (id, organization_id, project_id, activity_id, village_id, geo_level, level, title, unit, target_quantity, target_beneficiaries, period_start, period_end)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          targetId,
+          orgId,
+          projectId,
+          activityId,
+          villageId,
+          geoLevel,
+          level,
+          title,
+          unit,
+          targetQuantity,
+          targetBeneficiaries,
+          periodStart,
+          periodEnd
+        );
+        summary.targetsCreated += 1;
+      }
+
+      db.prepare(
+        `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+         VALUES (?, ?, ?, 'MASTER_DATA_BULK_IMPORTED', 'ORGANIZATION', ?, ?, ?)`
+      ).run(uid('aud'), orgId, req.authUser!.id, orgId, JSON.stringify(summary), now);
+
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    res.json({ ok: true, summary });
   }
 );
 
@@ -2025,6 +2767,13 @@ apiRouter.post(
       return;
     }
 
+    const rawActivityId = b.activityId ? String(b.activityId) : null;
+    const validActivityId =
+      rawActivityId &&
+      db.prepare(`SELECT id FROM activities WHERE id = ? AND organization_id = ?`).get(rawActivityId, orgId)
+        ? rawActivityId
+        : null;
+
     const formId = uid('frm');
     const now = new Date().toISOString();
 
@@ -2037,7 +2786,7 @@ apiRouter.post(
         formId,
         orgId,
         projectId,
-        b.activityId ? String(b.activityId) : null,
+        validActivityId,
         title,
         b.description ? String(b.description).trim() : null,
         b.isPublished !== false ? 1 : 0,
@@ -2322,9 +3071,14 @@ apiRouter.post('/submissions/sync', requireAuth, (req: AuthedRequest, res) => {
   const now = new Date().toISOString();
 
   for (const item of items) {
-    const clientSubmissionId = String(item.clientSubmissionId ?? '').trim();
+    const clientSubmissionId = String(item.clientSubmissionId ?? item.clientUuid ?? '').trim();
     const formId = String(item.formId ?? '').trim();
-    const villageId = item.villageId ? String(item.villageId) : null;
+    const rawVillageId = item.villageId ? String(item.villageId).trim() : null;
+    const villageId =
+      rawVillageId &&
+      db.prepare(`SELECT id FROM villages WHERE id = ? AND organization_id = ?`).get(rawVillageId, user.organizationId)
+        ? rawVillageId
+        : null;
     const dataJson =
       item.dataJson && typeof item.dataJson === 'object' ? item.dataJson : {};
 
@@ -2358,34 +3112,41 @@ apiRouter.post('/submissions/sync', requireAuth, (req: AuthedRequest, res) => {
     }
 
     const rawBen = Number(
-      dataJson.beneficiaries_reached ??
+      item.beneficiaryCount ??
+        dataJson.beneficiaries_reached ??
         dataJson.shg_members_trained ??
         dataJson.households_connected ??
         0
     );
     const beneficiaryCount = Number.isFinite(rawBen) ? Math.max(0, Math.trunc(rawBen)) : 0;
 
-    db.prepare(
-      `INSERT INTO form_submissions (id, client_submission_id, organization_id, form_id, project_id, activity_id, village_id, submitted_by_id, status, data_json, beneficiary_count, gps_lat, gps_lng, collected_at, synced_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'SUBMITTED', ?, ?, ?, ?, ?, ?)`
-    ).run(
-      uid('sub'),
-      clientSubmissionId,
-      user.organizationId,
-      form.id,
-      form.project_id,
-      form.activity_id,
-      villageId,
-      user.id,
-      JSON.stringify(dataJson),
-      beneficiaryCount,
-      item.gpsLat !== undefined && item.gpsLat !== null ? Number(item.gpsLat) : null,
-      item.gpsLng !== undefined && item.gpsLng !== null ? Number(item.gpsLng) : null,
-      String(item.collectedAt || now),
-      now
-    );
-
-    syncedIds.push(clientSubmissionId);
+    try {
+      db.prepare(
+        `INSERT INTO form_submissions (id, client_submission_id, organization_id, form_id, project_id, activity_id, village_id, submitted_by_id, status, data_json, beneficiary_count, gps_lat, gps_lng, collected_at, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'SUBMITTED', ?, ?, ?, ?, ?, ?)`
+      ).run(
+        uid('sub'),
+        clientSubmissionId,
+        user.organizationId,
+        form.id,
+        form.project_id,
+        form.activity_id,
+        villageId,
+        user.id,
+        JSON.stringify(dataJson),
+        beneficiaryCount,
+        item.gpsLat !== undefined && item.gpsLat !== null ? Number(item.gpsLat) : null,
+        item.gpsLng !== undefined && item.gpsLng !== null ? Number(item.gpsLng) : null,
+        String(item.collectedAt || now),
+        now
+      );
+      syncedIds.push(clientSubmissionId);
+    } catch (err) {
+      errors.push({
+        clientSubmissionId,
+        message: err instanceof Error ? err.message : 'Failed to save submission',
+      });
+    }
   }
 
   res.json({ syncedIds, skippedIds, errors });
@@ -2690,6 +3451,13 @@ apiRouter.post('/finance', requireFinanceAccess, (req: AuthedRequest, res) => {
     return;
   }
 
+  const rawActivityId = b.activityId ? String(b.activityId).trim() : null;
+  const validActivityId =
+    rawActivityId &&
+    db.prepare(`SELECT id FROM activities WHERE id = ? AND organization_id = ?`).get(rawActivityId, orgId)
+      ? rawActivityId
+      : null;
+
   const id = uid('fin');
   db.prepare(
     `INSERT INTO financial_transactions (id, organization_id, project_id, activity_id, type, category, amount, currency, transaction_date, voucher_number, vendor_or_donor, description, recorded_by_id, status)
@@ -2698,7 +3466,7 @@ apiRouter.post('/finance', requireFinanceAccess, (req: AuthedRequest, res) => {
     id,
     orgId,
     projectId,
-    b.activityId ? String(b.activityId) : null,
+    validActivityId,
     type,
     category,
     amount,
@@ -3148,26 +3916,53 @@ Provide:
 - **Emerging Trends & Operational Bottlenecks:** 3 bullet points examining approval backlog, data quality, geographic disparity, or target shortfalls.
 - **Actionable Recommendations (Next 30–60 Days):** 5 concrete, prioritized recommendations for Field Staff, Reporting Officers, and Program Leadership.`;
 
-    const candidateModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-4-neon'];
+    const candidateModels: { model: string; config?: Record<string, unknown> }[] = [
+      { model: 'gemini-3.1-flash-lite' },
+      { model: 'gemini-4-hydrogen', config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+    ];
     let markdown = '';
     let lastErr: unknown = null;
+    const startedAt = Date.now();
 
-    for (const modelName of candidateModels) {
-      try {
-        const response = await ai.models.generateContent({
-          model: modelName,
-          contents: prompt,
-        });
-        const text = response.text?.trim();
-        if (text) {
-          markdown = text;
-          break;
-        }
-      } catch (err) {
-        lastErr = err;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (!msg.includes('503') && !msg.includes('UNAVAILABLE') && !msg.includes('high demand')) {
-          throw err;
+    for (let attempt = 0; attempt < 2 && !markdown; attempt++) {
+      if (attempt > 0) {
+        if (Date.now() - startedAt > 11000) break;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+      for (const candidate of candidateModels) {
+        if (Date.now() - startedAt > 19000) break;
+        try {
+          const response = await ai.models.generateContent({
+            model: candidate.model,
+            contents: prompt,
+            config: {
+              ...(candidate.config ?? {}),
+              abortSignal: AbortSignal.timeout(9500),
+            },
+          });
+          const text = response.text?.trim();
+          if (text) {
+            markdown = text;
+            break;
+          }
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const errName = err instanceof Error ? err.name : '';
+          const retryable =
+            errName === 'TimeoutError' ||
+            errName === 'AbortError' ||
+            msg.includes('aborted') ||
+            msg.includes('timeout') ||
+            msg.includes('503') ||
+            msg.includes('UNAVAILABLE') ||
+            msg.includes('high demand') ||
+            msg.includes('429') ||
+            msg.includes('RESOURCE_EXHAUSTED') ||
+            msg.includes('quota');
+          if (!retryable) {
+            throw err;
+          }
         }
       }
     }
@@ -3211,10 +4006,30 @@ Provide:
   } catch (err) {
     console.error('Gemini report generation error:', err);
     const rawMsg = err instanceof Error ? err.message : 'Failed to generate AI report';
-    const friendlyMsg = rawMsg.includes('high demand') || rawMsg.includes('UNAVAILABLE')
-      ? 'Gemini AI is temporarily experiencing high demand. Please retry in a few seconds.'
-      : `AI report generation failed: ${rawMsg}`;
-    res.status(502).json({ error: friendlyMsg });
+    const errName = err instanceof Error ? err.name : '';
+    let friendlyMsg = 'AI report generation failed. Please retry in a few seconds.';
+    let statusCode = 502;
+    if (rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('quota')) {
+      statusCode = 429;
+      friendlyMsg =
+        'Gemini API quota limit reached for the current key. Please retry shortly or select a billing-enabled API key in Settings > Secrets.';
+    } else if (rawMsg.includes('403') || rawMsg.includes('PERMISSION_DENIED') || rawMsg.includes('API_KEY_INVALID')) {
+      statusCode = 403;
+      friendlyMsg =
+        'Gemini API key is missing permissions or invalid. Please check your key in Settings > Secrets.';
+    } else if (
+      errName === 'TimeoutError' ||
+      errName === 'AbortError' ||
+      rawMsg.includes('aborted') ||
+      rawMsg.includes('timeout') ||
+      rawMsg.includes('high demand') ||
+      rawMsg.includes('UNAVAILABLE') ||
+      rawMsg.includes('503')
+    ) {
+      statusCode = 503;
+      friendlyMsg = 'Gemini AI is temporarily experiencing high demand. Please retry in a few seconds.';
+    }
+    res.status(statusCode).json({ error: friendlyMsg });
   }
 });
 
@@ -3223,4 +4038,9 @@ registerDynamicModuleRoutes(apiRouter, {
   requireAuth,
   requireRole,
   requireFinanceAccess,
+});
+
+// Guarantee unmatched /api/* routes return JSON 404 rather than falling through to SPA HTML
+apiRouter.use((_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found' });
 });

@@ -30,6 +30,8 @@ import {
 import { apiFetch } from '../../lib/api';
 import type { Activity, AuthUser, District, Project, Taluka, Village } from '../../types/mis';
 import { VillageMap, type VillageMapPoint } from './VillageMap';
+import { CustomFormInsightsSection } from './CustomFormInsightsSection';
+import { DateInputDDMMYYYY } from '../common/DateInputDDMMYYYY';
 
 interface DashboardData {
   unrestricted: boolean;
@@ -262,18 +264,19 @@ export const DashboardView: React.FC<{
         </div>
 
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-7">
-          <input
-            type="date"
+          <DateInputDDMMYYYY
             aria-label="Start Date"
+            placeholder="From (DD/MM/YYYY)"
             value={filters.startDate}
-            onChange={(e) => setFilters({ ...filters, startDate: e.target.value })}
+            onChange={(iso) => setFilters({ ...filters, startDate: iso })}
             className="rounded-xl border border-emerald-200 bg-emerald-50/30 px-3 py-2 text-xs text-emerald-950 focus:border-emerald-600 focus:bg-white focus:outline-none"
           />
-          <input
-            type="date"
+          <DateInputDDMMYYYY
             aria-label="End Date"
+            placeholder="To (DD/MM/YYYY)"
+            min={filters.startDate || undefined}
             value={filters.endDate}
-            onChange={(e) => setFilters({ ...filters, endDate: e.target.value })}
+            onChange={(iso) => setFilters({ ...filters, endDate: iso })}
             className="rounded-xl border border-emerald-200 bg-emerald-50/30 px-3 py-2 text-xs text-emerald-950 focus:border-emerald-600 focus:bg-white focus:outline-none"
           />
           <select
@@ -806,6 +809,9 @@ export const DashboardView: React.FC<{
           )}
         </>
       )}
+
+      {/* Custom Form Insights — Real-Time Firestore & MIS Graphs */}
+      <CustomFormInsightsSection user={user} projects={projects} />
     </div>
   );
 };

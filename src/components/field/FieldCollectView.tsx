@@ -14,7 +14,10 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { apiFetch, fileToBase64 } from '../../lib/api';
+import { addCustomFormSubmissionInFirestore } from '../../lib/firestoreService';
 import { useI18n } from '../../lib/i18n';
+import { formatDateDDMMYYYY, formatDateTimeDDMMYYYY } from '../../utils/dateFormat';
+import { DateInputDDMMYYYY } from '../common/DateInputDDMMYYYY';
 import {
   cacheDefaultFieldSchema,
   cacheFormsAndVillages,
@@ -529,7 +532,21 @@ export const FieldCollectView: React.FC<{
       setValues({});
       if (isOnline) {
         await syncAllPendingQueues();
-        setNotice('Submitted and synced custom form record to server.');
+        await addCustomFormSubmissionInFirestore({
+          id: item.clientSubmissionId,
+          formId: activeForm.id,
+          formTitle: activeForm.title,
+          ngoId: user.organizationId ?? 'org_workspace',
+          ngoName: user.organizationName ?? 'NGO Workspace',
+          projectId: activeForm.projectId,
+          projectName: activeForm.projectName ?? 'General Program',
+          submittedAt: item.collectedAt,
+          fields: parsedData,
+          source: 'form_submission',
+          uploadedBy: user.email,
+        }).catch(() => {});
+        window.dispatchEvent(new Event('impactmis:submissions-updated'));
+        setNotice('Submitted and synced custom form record to server & Firestore.');
       } else {
         setNotice('Saved offline to IndexedDB queue. It will auto-sync once internet returns.');
       }
@@ -715,7 +732,7 @@ export const FieldCollectView: React.FC<{
                     {schema.targets.map((item) => (
                       <option key={item.id} value={item.id}>
                         {item.title} — Target: {item.targetQuantity.toLocaleString('en-IN')}{' '}
-                        {item.unit} ({item.periodStart} to {item.periodEnd})
+                        {item.unit} ({formatDateDDMMYYYY(item.periodStart)} to {formatDateDDMMYYYY(item.periodEnd)})
                       </option>
                     ))}
                   </select>
@@ -876,7 +893,7 @@ export const FieldCollectView: React.FC<{
                       {selectedTarget.targetBeneficiaries.toLocaleString('en-IN')}
                     </span>
                     <span>
-                      Period: {selectedTarget.periodStart} → {selectedTarget.periodEnd}
+                      Period: {formatDateDDMMYYYY(selectedTarget.periodStart)} → {formatDateDDMMYYYY(selectedTarget.periodEnd)}
                     </span>
                   </div>
                 </div>
@@ -888,16 +905,16 @@ export const FieldCollectView: React.FC<{
                   <label htmlFor="dyn-date" className="text-xs font-semibold text-slate-700">
                     {lang === 'mr' ? 'उपक्रमाची तारीख *' : 'Date of Activity *'}
                   </label>
-                  <input
+                  <DateInputDDMMYYYY
                     id="dyn-date"
-                    type="date"
                     required
+                    aria-label="Date of Activity"
                     value={activityDate}
-                    onChange={(e) => {
-                      setActivityDate(e.target.value);
+                    onChange={(iso) => {
+                      setActivityDate(iso);
                       setConfirmDuplicate(false);
                     }}
-                    className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 py-2 text-sm tabular-nums"
+                    className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
                   />
                 </div>
 
@@ -1128,6 +1145,16 @@ export const FieldCollectView: React.FC<{
                       />
                       Yes / Verified
                     </label>
+                  ) : fld.fieldType === 'DATE' ? (
+                    <DateInputDDMMYYYY
+                      id={`fld-${fld.fieldKey}`}
+                      required={fld.isRequired}
+                      aria-label={fld.label}
+                      placeholder={fld.placeholder || 'DD/MM/YYYY'}
+                      value={String(values[fld.fieldKey] ?? '')}
+                      onChange={(iso) => setValues({ ...values, [fld.fieldKey]: iso })}
+                      className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                    />
                   ) : (
                     <input
                       id={`fld-${fld.fieldKey}`}
@@ -1135,9 +1162,7 @@ export const FieldCollectView: React.FC<{
                       type={
                         fld.fieldType === 'NUMBER' || fld.fieldType === 'DECIMAL'
                           ? 'number'
-                          : fld.fieldType === 'DATE'
-                            ? 'date'
-                            : 'text'
+                          : 'text'
                       }
                       step={fld.fieldType === 'DECIMAL' ? '0.01' : undefined}
                       value={String(values[fld.fieldKey] ?? '')}
@@ -1214,7 +1239,7 @@ export const FieldCollectView: React.FC<{
                     {item.targetTitle} ({item.entryMode})
                   </div>
                   <div className="text-xs text-slate-500 tabular-nums">
-                    {item.villageName ?? 'Unassigned'} · {item.activityDate} · Achieved:{' '}
+                    {item.villageName ?? 'Unassigned'} · {formatDateDDMMYYYY(item.activityDate)} · Achieved:{' '}
                     {item.achievedQty}
                   </div>
                   {item.errorMessage && (
@@ -1231,7 +1256,7 @@ export const FieldCollectView: React.FC<{
                 <div className="min-w-0">
                   <div className="text-sm font-medium text-slate-900 truncate">{item.formTitle}</div>
                   <div className="text-xs text-slate-500">
-                    {item.villageName ?? 'Unassigned'} · {item.collectedAt.slice(0, 16).replace('T', ' ')}
+                    {item.villageName ?? 'Unassigned'} · {formatDateTimeDDMMYYYY(item.collectedAt)}
                   </div>
                   {item.errorMessage && (
                     <div className="text-xs text-red-600 mt-0.5">{item.errorMessage}</div>
@@ -1266,7 +1291,7 @@ export const FieldCollectView: React.FC<{
                     <span className="text-xs font-normal text-slate-500">· {e.entryMode}</span>
                   </div>
                   <div className="text-xs text-slate-500 tabular-nums">
-                    {e.villageName ?? e.districtName ?? 'Area'} · {e.activityDate} · Achieved{' '}
+                    {e.villageName ?? e.districtName ?? 'Area'} · {formatDateDDMMYYYY(e.activityDate)} · Achieved{' '}
                     <strong className="text-emerald-800">
                       {e.achievedQty} {e.targetUnit}
                     </strong>{' '}
@@ -1308,7 +1333,7 @@ export const FieldCollectView: React.FC<{
                 <div className="min-w-0">
                   <div className="text-sm font-medium text-slate-900 truncate">{s.formTitle}</div>
                   <div className="text-xs text-slate-500">
-                    {s.villageName ?? 'Unassigned'} · {s.collectedAt.slice(0, 10)} ·{' '}
+                    {s.villageName ?? 'Unassigned'} · {formatDateDDMMYYYY(s.collectedAt)} ·{' '}
                     {s.beneficiaryCount.toLocaleString('en-IN')} beneficiaries
                   </div>
                   {s.reviewNotes && (

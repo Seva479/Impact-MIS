@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type { Router } from 'express';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type { AuthedRequest } from './auth';
 import { assertStaffAreaAccess, db, getUserScopeFilter, uid } from './db';
 import {
@@ -419,7 +419,7 @@ export function registerDynamicModuleRoutes(
       return { status: 404, error: 'Selected indicator / target not found in your organization.' };
     }
 
-    const projectId = String(body.projectId || targetRow.project_id);
+    const projectId = String(targetRow.project_id);
     if (!assertStaffAreaAccess(user, projectId, villageId)) {
       return {
         status: 403,
@@ -427,15 +427,26 @@ export function registerDynamicModuleRoutes(
       };
     }
 
-    const activityId = body.activityId
-      ? String(body.activityId)
+    const rawActivityId = body.activityId
+      ? String(body.activityId).trim()
       : targetRow.activity_id
         ? String(targetRow.activity_id)
         : null;
+    const activityId =
+      rawActivityId &&
+      db.prepare(`SELECT id FROM activities WHERE id = ? AND organization_id = ?`).get(rawActivityId, orgId)
+        ? rawActivityId
+        : null;
 
-    // Resolve district/taluka from village if village provided
-    let resolvedDistrictId = districtId;
-    let resolvedTalukaId = talukaId;
+    // Resolve district/taluka from village if village provided; otherwise verify provided IDs exist
+    let resolvedDistrictId =
+      districtId && db.prepare(`SELECT id FROM districts WHERE id = ? AND organization_id = ?`).get(districtId, orgId)
+        ? districtId
+        : null;
+    let resolvedTalukaId =
+      talukaId && db.prepare(`SELECT id FROM talukas WHERE id = ? AND organization_id = ?`).get(talukaId, orgId)
+        ? talukaId
+        : null;
     if (villageId) {
       const vRow = db
         .prepare(`SELECT district_id, taluka_id FROM villages WHERE id = ? AND organization_id = ?`)
@@ -700,6 +711,17 @@ export function registerDynamicModuleRoutes(
       return;
     }
 
+    const validDistrictId =
+      districtId &&
+      db.prepare(`SELECT id FROM districts WHERE id = ? AND organization_id = ?`).get(districtId, orgId)
+        ? districtId
+        : null;
+    const validVillageId =
+      villageId &&
+      db.prepare(`SELECT id FROM villages WHERE id = ? AND organization_id = ?`).get(villageId, orgId)
+        ? villageId
+        : null;
+
     const id = uid('grt');
     const now = new Date().toISOString();
     db.prepare(
@@ -716,8 +738,8 @@ export function registerDynamicModuleRoutes(
       periodStart,
       periodEnd,
       projectId,
-      districtId,
-      villageId,
+      validDistrictId,
+      validVillageId,
       user.id,
       now
     );
@@ -774,6 +796,25 @@ export function registerDynamicModuleRoutes(
       return;
     }
 
+    const validProject = db
+      .prepare(`SELECT id FROM projects WHERE id = ? AND organization_id = ?`)
+      .get(projectId, orgId);
+    if (!validProject) {
+      res.status(400).json({ error: 'Selected project not found in your NGO.' });
+      return;
+    }
+
+    const validDistrictId =
+      districtId &&
+      db.prepare(`SELECT id FROM districts WHERE id = ? AND organization_id = ?`).get(districtId, orgId)
+        ? districtId
+        : null;
+    const validVillageId =
+      villageId &&
+      db.prepare(`SELECT id FROM villages WHERE id = ? AND organization_id = ?`).get(villageId, orgId)
+        ? villageId
+        : null;
+
     db.prepare(
       `UPDATE grants
        SET name = ?, donor_name = ?, budget_head = ?, fund_type = ?, sanctioned_amount = ?,
@@ -788,8 +829,8 @@ export function registerDynamicModuleRoutes(
       periodStart,
       periodEnd,
       projectId,
-      districtId,
-      villageId,
+      validDistrictId,
+      validVillageId,
       status,
       id,
       orgId
@@ -875,6 +916,11 @@ export function registerDynamicModuleRoutes(
       return;
     }
 
+    if (!db.prepare(`SELECT id FROM projects WHERE id = ? AND organization_id = ?`).get(projectId, orgId)) {
+      res.status(400).json({ error: 'Selected project not found in your organization.' });
+      return;
+    }
+
     let fundType: FundType = 'RESTRICTED';
     let resolvedDistrictId: string | null = null;
 
@@ -890,12 +936,22 @@ export function registerDynamicModuleRoutes(
       resolvedDistrictId = grant.district_id;
     }
 
+    let validVillageId: string | null = null;
     if (villageId) {
       const vRow = db
-        .prepare(`SELECT district_id FROM villages WHERE id = ? AND organization_id = ?`)
-        .get(villageId, orgId) as { district_id: string } | undefined;
-      if (vRow) resolvedDistrictId = vRow.district_id;
+        .prepare(`SELECT id, district_id FROM villages WHERE id = ? AND organization_id = ?`)
+        .get(villageId, orgId) as { id: string; district_id: string } | undefined;
+      if (vRow) {
+        validVillageId = vRow.id;
+        resolvedDistrictId = vRow.district_id;
+      }
     }
+
+    const validApprovedById =
+      approvedById &&
+      db.prepare(`SELECT id FROM users WHERE id = ? AND organization_id = ?`).get(approvedById, orgId)
+        ? approvedById
+        : null;
 
     let receiptUrl: string | null = null;
     if (b.receiptBase64 && typeof b.receiptBase64 === 'string') {
@@ -922,11 +978,11 @@ export function registerDynamicModuleRoutes(
       grantId,
       budgetHead,
       fundType,
-      villageId,
+      validVillageId,
       resolvedDistrictId,
       paymentMode,
       receiptUrl,
-      approvedById,
+      validApprovedById,
       budgetHead,
       amount,
       transactionDate,
@@ -1663,24 +1719,51 @@ Cite only real numbers from the dataset above.`;
         httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
       });
 
-      const candidateModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-4-neon'];
+      const candidateModels: { model: string; config?: Record<string, unknown> }[] = [
+        { model: 'gemini-3.1-flash-lite' },
+        { model: 'gemini-4-hydrogen', config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+      ];
       let markdown = '';
       let lastErr: unknown = null;
-      for (const modelName of candidateModels) {
-        try {
-          const response = await ai.models.generateContent({
-            model: modelName,
-            contents: prompt,
-          });
-          if (response.text?.trim()) {
-            markdown = response.text.trim();
-            break;
-          }
-        } catch (err) {
-          lastErr = err;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (!msg.includes('503') && !msg.includes('UNAVAILABLE') && !msg.includes('high demand')) {
-            throw err;
+      const startedAt = Date.now();
+      for (let attempt = 0; attempt < 2 && !markdown; attempt++) {
+        if (attempt > 0) {
+          if (Date.now() - startedAt > 11000) break;
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+        for (const candidate of candidateModels) {
+          if (Date.now() - startedAt > 19000) break;
+          try {
+            const response = await ai.models.generateContent({
+              model: candidate.model,
+              contents: prompt,
+              config: {
+                ...(candidate.config ?? {}),
+                abortSignal: AbortSignal.timeout(9500),
+              },
+            });
+            if (response.text?.trim()) {
+              markdown = response.text.trim();
+              break;
+            }
+          } catch (err) {
+            lastErr = err;
+            const msg = err instanceof Error ? err.message : String(err);
+            const errName = err instanceof Error ? err.name : '';
+            const retryable =
+              errName === 'TimeoutError' ||
+              errName === 'AbortError' ||
+              msg.includes('aborted') ||
+              msg.includes('timeout') ||
+              msg.includes('503') ||
+              msg.includes('UNAVAILABLE') ||
+              msg.includes('high demand') ||
+              msg.includes('429') ||
+              msg.includes('RESOURCE_EXHAUSTED') ||
+              msg.includes('quota');
+            if (!retryable) {
+              throw err;
+            }
           }
         }
       }
@@ -1693,8 +1776,32 @@ Cite only real numbers from the dataset above.`;
 
       res.json({ markdown });
     } catch (err) {
+      console.error('Analyze dataset AI error:', err);
       const rawMsg = err instanceof Error ? err.message : 'AI summary generation failed';
-      res.status(502).json({ error: rawMsg });
+      const errName = err instanceof Error ? err.name : '';
+      let friendlyMsg = 'AI summary generation failed. Please retry in a few seconds.';
+      let statusCode = 502;
+      if (rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('quota')) {
+        statusCode = 429;
+        friendlyMsg =
+          'Gemini API quota limit reached for the current key. Please retry shortly or select a billing-enabled API key in Settings > Secrets.';
+      } else if (rawMsg.includes('403') || rawMsg.includes('PERMISSION_DENIED') || rawMsg.includes('API_KEY_INVALID')) {
+        statusCode = 403;
+        friendlyMsg =
+          'Gemini API key is missing permissions or invalid. Please check your key in Settings > Secrets.';
+      } else if (
+        errName === 'TimeoutError' ||
+        errName === 'AbortError' ||
+        rawMsg.includes('aborted') ||
+        rawMsg.includes('timeout') ||
+        rawMsg.includes('high demand') ||
+        rawMsg.includes('UNAVAILABLE') ||
+        rawMsg.includes('503')
+      ) {
+        statusCode = 503;
+        friendlyMsg = 'Gemini AI is temporarily experiencing high demand. Please retry in a few seconds.';
+      }
+      res.status(statusCode).json({ error: friendlyMsg });
     }
   });
 

@@ -1,0 +1,417 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions (Eight Pillars Hardened Rules)
+    // ===============================================================
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.uid != null
+        && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'seva.ecology@gmail.com') ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlug(slug) {
+      return slug is string && slug.size() >= 2 && slug.size() <= 80 && slug.matches('^[a-z0-9\\-]+$');
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.size() <= 160 && (
+        email == '' || email.matches('^[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}$')
+      );
+    }
+
+    function isRequiredEmail(email) {
+      return email is string && email.size() >= 5 && email.size() <= 160
+        && email.matches('^[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isStringInRange(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isNonNegNumber(val) {
+      return (val is int || val is float) && val >= 0 && val <= 100000000000;
+    }
+
+    function isFiniteNumber(val) {
+      return (val is int || val is float) && val >= -100000000000 && val <= 100000000000;
+    }
+
+    // --- Entity Validators ---
+
+    function isValidNgo(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'slug', 'email', 'status', 'subscriptionTier',
+          'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'slug', 'registrationNumber', 'email', 'phone',
+          'district', 'state', 'mission', 'status', 'subscriptionTier',
+          'adminFullName', 'adminEmail', 'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isStringInRange(data.name, 2, 160)
+        && isValidSlug(data.slug)
+        && (!('registrationNumber' in data) || isStringInRange(data.registrationNumber, 0, 100))
+        && isRequiredEmail(data.email)
+        && (!('phone' in data) || isStringInRange(data.phone, 0, 40))
+        && (!('district' in data) || isStringInRange(data.district, 0, 100))
+        && (!('state' in data) || isStringInRange(data.state, 0, 100))
+        && (!('mission' in data) || isStringInRange(data.mission, 0, 1000))
+        && data.status in ['ACTIVE', 'SUSPENDED']
+        && data.subscriptionTier in ['STANDARD', 'ENTERPRISE']
+        && (!('adminFullName' in data) || isStringInRange(data.adminFullName, 0, 120))
+        && (!('adminEmail' in data) || isValidEmail(data.adminEmail))
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomForm(data) {
+      return data.keys().hasAll([
+          'id', 'ngoId', 'title', 'fields', 'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ngoId', 'ngoName', 'projectId', 'projectName',
+          'title', 'description', 'fields', 'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ngoId)
+        && (!('ngoName' in data) || isStringInRange(data.ngoName, 0, 160))
+        && (!('projectId' in data) || isValidId(data.projectId))
+        && (!('projectName' in data) || isStringInRange(data.projectName, 0, 160))
+        && isStringInRange(data.title, 2, 180)
+        && (!('description' in data) || isStringInRange(data.description, 0, 1000))
+        && data.fields is list
+        && data.fields.size() <= 50
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomFormSubmission(data) {
+      return data.keys().hasAll([
+          'id', 'formId', 'ngoId', 'submittedAt', 'fields', 'source', 'ownerId', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'formId', 'formTitle', 'ngoId', 'ngoName', 'projectId', 'projectName',
+          'submittedAt', 'fields', 'source', 'uploadedBy', 'ownerId', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.formId)
+        && (!('formTitle' in data) || isStringInRange(data.formTitle, 0, 180))
+        && isValidId(data.ngoId)
+        && (!('ngoName' in data) || isStringInRange(data.ngoName, 0, 160))
+        && (!('projectId' in data) || isValidId(data.projectId))
+        && (!('projectName' in data) || isStringInRange(data.projectName, 0, 160))
+        && isStringInRange(data.submittedAt, 4, 40)
+        && data.fields is map
+        && data.fields.size() <= 60
+        && data.source in ['form_submission', 'excel_upload']
+        && (!('uploadedBy' in data) || isStringInRange(data.uploadedBy, 0, 160))
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidGrant(data) {
+      return data.keys().hasAll([
+          'id', 'ngoId', 'name', 'donorName', 'fundType', 'sanctionedAmount',
+          'periodStart', 'periodEnd', 'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ngoId', 'ngoName', 'grantCode', 'name', 'donorName', 'theme',
+          'budgetHead', 'fundType', 'sanctionedAmount', 'periodStart', 'periodEnd',
+          'projectId', 'openingBalance', 'interestEarned', 'cashInHand', 'cashAtBank',
+          'fixedDeposits', 'advances', 'othersPayables', 'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ngoId)
+        && (!('ngoName' in data) || isStringInRange(data.ngoName, 0, 160))
+        && (!('grantCode' in data) || isStringInRange(data.grantCode, 0, 80))
+        && isStringInRange(data.name, 2, 180)
+        && isStringInRange(data.donorName, 1, 160)
+        && (!('theme' in data) || isStringInRange(data.theme, 0, 120))
+        && (!('budgetHead' in data) || isStringInRange(data.budgetHead, 0, 120))
+        && data.fundType in ['RESTRICTED', 'UNRESTRICTED']
+        && isNonNegNumber(data.sanctionedAmount)
+        && isStringInRange(data.periodStart, 4, 30)
+        && isStringInRange(data.periodEnd, 4, 30)
+        && (!('projectId' in data) || isValidId(data.projectId))
+        && (!('openingBalance' in data) || isFiniteNumber(data.openingBalance))
+        && (!('interestEarned' in data) || isNonNegNumber(data.interestEarned))
+        && (!('cashInHand' in data) || isNonNegNumber(data.cashInHand))
+        && (!('cashAtBank' in data) || isNonNegNumber(data.cashAtBank))
+        && (!('fixedDeposits' in data) || isNonNegNumber(data.fixedDeposits))
+        && (!('advances' in data) || isNonNegNumber(data.advances))
+        && (!('othersPayables' in data) || isFiniteNumber(data.othersPayables))
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExpense(data) {
+      return data.keys().hasAll([
+          'id', 'ngoId', 'grantId', 'category', 'amount', 'transactionDate', 'status', 'ownerId', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ngoId', 'grantId', 'projectId', 'category', 'ucCategory',
+          'amount', 'transactionDate', 'voucherNumber', 'status', 'ownerId', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ngoId)
+        && isValidId(data.grantId)
+        && (!('projectId' in data) || isValidId(data.projectId))
+        && isStringInRange(data.category, 1, 120)
+        && (!('ucCategory' in data) || data.ucCategory in ['SALARY_PROGRAM', 'SALARY_ADMIN', 'CAPEX', 'TRAVEL', 'PROGRAM', 'ADMIN'])
+        && isNonNegNumber(data.amount)
+        && isStringInRange(data.transactionDate, 4, 30)
+        && (!('voucherNumber' in data) || isStringInRange(data.voucherNumber, 0, 80))
+        && data.status in ['DRAFT', 'SUBMITTED', 'APPROVED', 'PAID', 'REJECTED']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFundRelease(data) {
+      return data.keys().hasAll([
+          'id', 'ngoId', 'grantId', 'amount', 'releaseDate', 'ownerId', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ngoId', 'grantId', 'amount', 'releaseDate', 'trancheLabel', 'ownerId', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ngoId)
+        && isValidId(data.grantId)
+        && isNonNegNumber(data.amount)
+        && isStringInRange(data.releaseDate, 4, 30)
+        && (!('trancheLabel' in data) || isStringInRange(data.trancheLabel, 0, 100))
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUserPreference(data) {
+      return data.keys().hasAll(['userId', 'language', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'language', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.language in ['en', 'hi', 'mr', 'bn', 'te', 'ta', 'gu', 'kn', 'ml', 'or', 'pa', 'as', 'ur']
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt'])
+        && isValidId(data.uid)
+        && isRequiredEmail(data.email)
+        && data.createdAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collections
+    // ===============================================================
+
+    match /ngos/{ngoId} {
+      allow get: if isValidId(ngoId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(ngoId)
+        && isSignedIn()
+        && isValidNgo(incoming())
+        && incoming().id == ngoId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(ngoId)
+        && (isOwner(existing().ownerId) || isAdmin())
+        && isValidNgo(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'registrationNumber', 'email', 'phone', 'district', 'state',
+          'mission', 'status', 'subscriptionTier', 'adminFullName', 'adminEmail', 'updatedAt'
+        ])
+        && incoming().id == existing().id
+        && incoming().slug == existing().slug
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(ngoId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    match /custom_forms/{formId} {
+      allow get: if isValidId(formId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(formId)
+        && isSignedIn()
+        && isValidCustomForm(incoming())
+        && incoming().id == formId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(formId)
+        && (isOwner(existing().ownerId) || isAdmin())
+        && isValidCustomForm(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'ngoName', 'projectId', 'projectName', 'title', 'description', 'fields', 'updatedAt'
+        ])
+        && incoming().id == existing().id
+        && incoming().ngoId == existing().ngoId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(formId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    match /custom_form_submissions/{submissionId} {
+      allow get: if isValidId(submissionId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(submissionId)
+        && isSignedIn()
+        && isValidCustomFormSubmission(incoming())
+        && incoming().id == submissionId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(submissionId)
+        && (isOwner(existing().ownerId) || isAdmin())
+        && isValidCustomFormSubmission(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'formTitle', 'ngoName', 'projectId', 'projectName', 'submittedAt', 'fields', 'uploadedBy'
+        ])
+        && incoming().id == existing().id
+        && incoming().formId == existing().formId
+        && incoming().ngoId == existing().ngoId
+        && incoming().source == existing().source
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(submissionId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    match /grants/{grantId} {
+      allow get: if isValidId(grantId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(grantId)
+        && isSignedIn()
+        && isValidGrant(incoming())
+        && incoming().id == grantId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(grantId)
+        && (isOwner(existing().ownerId) || isAdmin())
+        && isValidGrant(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'ngoName', 'grantCode', 'name', 'donorName', 'theme', 'budgetHead', 'fundType',
+          'sanctionedAmount', 'periodStart', 'periodEnd', 'projectId', 'openingBalance',
+          'interestEarned', 'cashInHand', 'cashAtBank', 'fixedDeposits', 'advances',
+          'othersPayables', 'updatedAt'
+        ])
+        && incoming().id == existing().id
+        && incoming().ngoId == existing().ngoId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(grantId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    match /expenses/{expenseId} {
+      allow get: if isValidId(expenseId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(expenseId)
+        && isSignedIn()
+        && isValidExpense(incoming())
+        && incoming().id == expenseId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(expenseId)
+        && (isOwner(existing().ownerId) || isAdmin())
+        && isValidExpense(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'category', 'ucCategory', 'amount', 'transactionDate', 'voucherNumber', 'status'
+        ])
+        && incoming().id == existing().id
+        && incoming().ngoId == existing().ngoId
+        && incoming().grantId == existing().grantId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(expenseId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    match /fund_releases/{releaseId} {
+      allow get: if isValidId(releaseId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(releaseId)
+        && isSignedIn()
+        && isValidFundRelease(incoming())
+        && incoming().id == releaseId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(releaseId)
+        && (isOwner(existing().ownerId) || isAdmin())
+        && isValidFundRelease(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'amount', 'releaseDate', 'trancheLabel'
+        ])
+        && incoming().id == existing().id
+        && incoming().ngoId == existing().ngoId
+        && incoming().grantId == existing().grantId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(releaseId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    match /user_preferences/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserPreference(incoming())
+        && incoming().userId == userId
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserPreference(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['language', 'updatedAt'])
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isAdmin()
+        && isValidAdminRecord(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Default deny all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

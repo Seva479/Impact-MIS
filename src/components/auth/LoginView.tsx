@@ -11,14 +11,18 @@ import {
   BarChart3,
   WifiOff,
   KeyRound,
+  Languages,
 } from 'lucide-react';
 import { apiFetch, setAuthToken } from '../../lib/api';
 import { signInSuperAdminWithGoogle } from '../../lib/googleAuth';
+import { useI18n, type AppLang } from '../../lib/i18n';
 import type { AuthUser } from '../../types/mis';
 
 export const LoginView: React.FC<{
   onAuthenticated: (user: AuthUser) => void;
-}> = ({ onAuthenticated }) => {
+  sessionNotice?: string | null;
+}> = ({ onAuthenticated, sessionNotice }) => {
+  const { lang, setLang, t, languages } = useI18n();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -54,8 +58,10 @@ export const LoginView: React.FC<{
       const { accessToken } = await signInSuperAdminWithGoogle();
       const res = await fetch('/api/auth/google-super-admin', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           Authorization: `Bearer ${accessToken}`,
+          'X-Requested-With': 'XMLHttpRequest',
         },
       });
       const body = (await res.json().catch(() => null)) as
@@ -93,9 +99,9 @@ export const LoginView: React.FC<{
                 <Leaf className="h-6 w-6" />
               </div>
               <div>
-                <h1 className="text-xl font-bold tracking-tight text-white">ImpactMIS</h1>
+                <h1 className="text-xl font-bold tracking-tight text-white">{t('app.name')}</h1>
                 <p className="text-xs font-medium text-emerald-300">
-                  Multi-NGO MIS &amp; Field ERP Platform
+                  {t('app.tagline')}
                 </p>
               </div>
             </div>
@@ -157,18 +163,46 @@ export const LoginView: React.FC<{
         {/* Right Production Sign-In Panel */}
         <div className="lg:col-span-7 flex flex-col justify-center bg-white p-7 md:p-11">
           <div className="mx-auto w-full max-w-md space-y-6">
+            <div className="flex items-center justify-end">
+              <label className="inline-flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-1.5">
+                <Languages className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />
+                <span className="sr-only">{t('common.language')}</span>
+                <select
+                  aria-label={t('common.language')}
+                  value={lang}
+                  onChange={(e) => setLang(e.target.value as AppLang)}
+                  className="bg-transparent text-xs font-semibold text-emerald-950 focus:outline-none cursor-pointer"
+                >
+                  {languages.map((opt) => (
+                    <option key={opt.code} value={opt.code}>
+                      {opt.nativeName} ({opt.name})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
             <div className="space-y-1.5">
               <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-emerald-700">
                 <KeyRound className="h-3.5 w-3.5" />
-                NGO Staff &amp; Admin Access
+                {t('login.eyebrow')}
               </div>
               <h2 className="text-2xl font-bold tracking-tight text-emerald-950">
-                Sign in to your workspace
+                {t('login.title')}
               </h2>
               <p className="text-sm text-slate-600">
-                Use the Login ID and Password assigned by your NGO Administrator or Platform Super Admin.
+                {t('login.subtitle')}
               </p>
             </div>
+
+            {sessionNotice && !error && (
+              <div
+                role="status"
+                className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900"
+              >
+                {sessionNotice}
+              </div>
+            )}
 
             {error && (
               <div
@@ -185,7 +219,7 @@ export const LoginView: React.FC<{
                   htmlFor="login-email"
                   className="block text-sm font-medium text-emerald-950"
                 >
-                  Work Email / Login ID
+                  {t('login.emailLabel')}
                 </label>
                 <div className="relative">
                   <Mail className="absolute left-3.5 top-3 h-4 w-4 text-emerald-600" />
@@ -207,7 +241,7 @@ export const LoginView: React.FC<{
                   htmlFor="login-password"
                   className="block text-sm font-medium text-emerald-950"
                 >
-                  Password
+                  {t('login.passwordLabel')}
                 </label>
                 <div className="relative">
                   <Lock className="absolute left-3.5 top-3 h-4 w-4 text-emerald-600" />
@@ -240,10 +274,10 @@ export const LoginView: React.FC<{
                 {loading ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Authenticating...
+                    {t('login.authenticating')}
                   </>
                 ) : (
-                  'Sign In to NGO Workspace'
+                  t('login.submitBtn')
                 )}
               </button>
             </form>
@@ -255,7 +289,7 @@ export const LoginView: React.FC<{
               </div>
               <div className="relative flex justify-center">
                 <span className="bg-white px-3 text-xs font-semibold uppercase tracking-wider text-emerald-700/80">
-                  Platform Super Admin
+                  {t('login.superAdminLabel')}
                 </span>
               </div>
             </div>
@@ -295,8 +329,8 @@ export const LoginView: React.FC<{
                 )}
                 <span>
                   {googleLoading
-                    ? 'Verifying Google Account...'
-                    : 'Sign in with Google (Super Admin)'}
+                    ? t('login.authenticating')
+                    : t('login.googleBtn')}
                 </span>
               </button>
             </div>

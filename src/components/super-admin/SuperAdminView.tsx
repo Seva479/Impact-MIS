@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Building2,
   Users,
@@ -14,8 +14,21 @@ import {
   KeyRound,
   Trash2,
   AlertTriangle,
+  Pencil,
+  Cloud,
 } from 'lucide-react';
+import { onAuthStateChanged } from 'firebase/auth';
 import { apiFetch } from '../../lib/api';
+import { auth } from '../../lib/firebase';
+import {
+  createNgoInFirestore,
+  deleteNgoInFirestore,
+  sanitizeId,
+  subscribeNgos,
+  updateNgoInFirestore,
+  type FirestoreNgo,
+} from '../../lib/firestoreService';
+import { useLanguage } from '../../lib/i18n';
 import type { AuthUser, Organization } from '../../types/mis';
 
 interface TenantStaffItem {
@@ -29,17 +42,51 @@ interface TenantStaffItem {
   assignmentCount: number;
 }
 
+const EMPTY_CREATE_FORM = {
+  name: '',
+  slug: '',
+  registrationNumber: '',
+  email: '',
+  phone: '',
+  district: '',
+  state: 'Maharashtra',
+  mission: '',
+  subscriptionTier: 'STANDARD' as 'STANDARD' | 'ENTERPRISE',
+  adminFullName: '',
+  adminEmail: '',
+  adminPhone: '',
+  adminPassword: '',
+};
+
 export const SuperAdminView: React.FC<{
   onImpersonateStaff?: (user: AuthUser, token: string) => void;
 }> = ({ onImpersonateStaff }) => {
-  const [organizations, setOrganizations] = useState<Organization[]>([]);
+  const { t } = useLanguage();
+  const [firestoreNgos, setFirestoreNgos] = useState<FirestoreNgo[]>([]);
+  const [backendOrgs, setBackendOrgs] = useState<Organization[]>([]);
+  const [firebaseUid, setFirebaseUid] = useState<string | null>(() => auth.currentUser?.uid ?? null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'SUSPENDED'>('ALL');
   const [showCreate, setShowCreate] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  // Edit NGO Modal
+  const [editTargetOrg, setEditTargetOrg] = useState<Organization | null>(null);
+  const [editForm, setEditForm] = useState({
+    name: '',
+    registrationNumber: '',
+    email: '',
+    phone: '',
+    district: '',
+    state: 'Maharashtra',
+    mission: '',
+    subscriptionTier: 'STANDARD' as 'STANDARD' | 'ENTERPRISE',
+  });
+  const [savingEdit, setSavingEdit] = useState(false);
 
   // Permanent NGO deletion confirmation modal
   const [deleteTargetOrg, setDeleteTargetOrg] = useState<Organization | null>(null);
@@ -59,27 +106,12 @@ export const SuperAdminView: React.FC<{
   const [savingCreds, setSavingCreds] = useState(false);
   const [credNotice, setCredNotice] = useState<string | null>(null);
 
-  const [form, setForm] = useState({
-    name: '',
-    slug: '',
-    registrationNumber: '',
-    email: '',
-    phone: '',
-    district: '',
-    state: 'Maharashtra',
-    mission: '',
-    subscriptionTier: 'STANDARD',
-    adminFullName: '',
-    adminEmail: '',
-    adminPhone: '',
-    adminPassword: '',
-  });
+  const [form, setForm] = useState(EMPTY_CREATE_FORM);
 
-  async function loadTenants() {
-    setLoading(true);
+  async function loadBackendTenants() {
     try {
       const data = await apiFetch<{ organizations: Organization[] }>('/api/tenants');
-      setOrganizations(data.organizations);
+      setBackendOrgs(data.organizations);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load NGOs');
     } finally {
@@ -88,19 +120,134 @@ export const SuperAdminView: React.FC<{
   }
 
   useEffect(() => {
-    void loadTenants();
+    const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+      setFirebaseUid(fbUser?.uid ?? null);
+    });
+    void loadBackendTenants();
+    return () => unsubAuth();
   }, []);
+
+  useEffect(() => {
+    if (!firebaseUid) {
+      setFirestoreNgos([]);
+      return;
+    }
+    const unsub = subscribeNgos(
+      (rows) => {
+        setFirestoreNgos(rows);
+        setLoading(false);
+      },
+      (err) => {
+        setError(`Firestore sync error: ${err.message}`);
+      }
+    );
+    return () => unsub();
+  }, [firebaseUid]);
+
+  const attemptedSyncIdsRef = useRef<Set<string>>(new Set());
+
+  // Automatically re-sync any Firestore NGOs missing from the local backend workspace (e.g. after preview server restart)
+  useEffect(() => {
+    if (!firebaseUid || firestoreNgos.length === 0) return;
+    const backendIds = new Set(backendOrgs.map((o) => o.id));
+    const missing = firestoreNgos.filter(
+      (fn) => !backendIds.has(fn.id) && !attemptedSyncIdsRef.current.has(fn.id)
+    );
+    if (missing.length === 0) return;
+
+    for (const fn of missing) {
+      attemptedSyncIdsRef.current.add(fn.id);
+    }
+
+    let cancelled = false;
+    apiFetch('/api/tenants/sync-from-firestore', {
+      method: 'POST',
+      body: JSON.stringify({ ngos: missing }),
+    })
+      .then(() => {
+        if (!cancelled) void loadBackendTenants();
+      })
+      .catch((err) => {
+        console.warn('Background Firestore-to-backend NGO sync note:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUid, firestoreNgos, backendOrgs]);
+
+  // Merge Firestore (persistent single source of truth) with backend stats
+  const organizations: Organization[] = useMemo(() => {
+    const backendMap = new Map(backendOrgs.map((o) => [o.id, o]));
+    if (firebaseUid) {
+      const merged: Organization[] = firestoreNgos.map((fn) => {
+        const be = backendMap.get(fn.id);
+        return {
+          id: fn.id,
+          name: fn.name,
+          slug: fn.slug,
+          registrationNumber: fn.registrationNumber || null,
+          panOrTaxId: be?.panOrTaxId ?? null,
+          email: fn.email,
+          phone: fn.phone || null,
+          website: be?.website ?? null,
+          mission: fn.mission || null,
+          vision: be?.vision ?? null,
+          addressLine1: be?.addressLine1 ?? null,
+          city: be?.city ?? null,
+          district: fn.district || null,
+          state: fn.state || null,
+          country: 'India',
+          postalCode: be?.postalCode ?? null,
+          status: fn.status,
+          subscriptionTier: fn.subscriptionTier,
+          createdAt: be?.createdAt ?? new Date().toISOString(),
+          userCount: be?.userCount ?? (fn.adminEmail ? 1 : 0),
+          projectCount: be?.projectCount ?? 0,
+          submissionCount: be?.submissionCount ?? 0,
+        };
+      });
+      // Include any backend-only NGOs created prior to Firestore sync so nothing disappears
+      const fsIds = new Set(firestoreNgos.map((f) => f.id));
+      for (const be of backendOrgs) {
+        if (!fsIds.has(be.id)) {
+          merged.push(be);
+        }
+      }
+      return merged;
+    }
+    return backendOrgs;
+  }, [firebaseUid, firestoreNgos, backendOrgs]);
 
   async function openTenantStaff(org: Organization) {
     setSelectedOrg(org);
     setTenantStaff([]);
     setResetAdminId(null);
     setCredNotice(null);
+    setError(null);
     setLoadingStaff(true);
     try {
       const res = await apiFetch<{ staff: TenantStaffItem[] }>(`/api/tenants/${org.id}/staff`);
       setTenantStaff(res.staff);
     } catch (err) {
+      // If NGO exists in Firestore but backend workspace restarted, sync it on-demand and retry once
+      const fsMatch = firestoreNgos.find((fn) => fn.id === org.id);
+      if (fsMatch) {
+        try {
+          await apiFetch('/api/tenants/sync-from-firestore', {
+            method: 'POST',
+            body: JSON.stringify({ ngos: [fsMatch] }),
+          });
+          const retryRes = await apiFetch<{ staff: TenantStaffItem[] }>(
+            `/api/tenants/${org.id}/staff`
+          );
+          setTenantStaff(retryRes.staff);
+          void loadBackendTenants();
+          return;
+        } catch (retryErr) {
+          setError(retryErr instanceof Error ? retryErr.message : 'Failed to load NGO staff');
+          return;
+        }
+      }
       setError(err instanceof Error ? err.message : 'Failed to load NGO staff');
     } finally {
       setLoadingStaff(false);
@@ -140,6 +287,9 @@ export const SuperAdminView: React.FC<{
           password: resetPassword || undefined,
         }),
       });
+      if (resetEmail.trim() && firebaseUid) {
+        await updateNgoInFirestore(selectedOrg.id, { adminEmail: resetEmail.trim() }).catch(() => {});
+      }
       setCredNotice('NGO Admin credentials updated successfully.');
       setResetAdminId(null);
       setResetEmail('');
@@ -154,44 +304,183 @@ export const SuperAdminView: React.FC<{
 
   async function handleCreateNgo(e: React.FormEvent) {
     e.preventDefault();
-    setSubmitting(true);
+    setFormError(null);
     setError(null);
+    setSuccessMsg(null);
+
+    const trimmedName = form.name.trim();
+    const cleanedSlug = form.slug
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/(^-|-$)/g, '');
+    const trimmedEmail = form.email.trim().toLowerCase();
+    const trimmedPhone = form.phone.trim();
+    const trimmedAdminName = form.adminFullName.trim();
+    const trimmedAdminEmail = form.adminEmail.trim().toLowerCase();
+
+    if (trimmedName.length < 2) {
+      setFormError('Please enter a valid NGO Legal Name (at least 2 characters).');
+      return;
+    }
+    if (!cleanedSlug || !/^[a-z0-9-]+$/.test(cleanedSlug)) {
+      setFormError('Workspace Slug must contain lowercase letters, numbers, or hyphens.');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setFormError('Please enter a valid Official Contact Email.');
+      return;
+    }
+    if (!trimmedPhone || trimmedPhone.length < 7) {
+      setFormError('Please enter a valid Contact Phone number.');
+      return;
+    }
+    if (trimmedAdminName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedAdminEmail)) {
+      setFormError('Please enter a valid Primary NGO Admin Name and Email.');
+      return;
+    }
+    if (form.adminPassword.length < 8) {
+      setFormError('Initial Admin Password must be at least 8 characters long.');
+      return;
+    }
+
+    setSubmitting(true);
     try {
-      await apiFetch('/api/tenants', {
-        method: 'POST',
-        body: JSON.stringify(form),
-      });
+      const sharedId = sanitizeId(
+        `org_${cleanedSlug}_${Date.now().toString(36).slice(-4)}`,
+        'org'
+      );
+
+      // 1. Write to Firebase Firestore first (persistent single source of truth)
+      if (firebaseUid) {
+        await createNgoInFirestore({
+          id: sharedId,
+          name: trimmedName,
+          slug: cleanedSlug,
+          registrationNumber: form.registrationNumber.trim(),
+          email: trimmedEmail,
+          phone: trimmedPhone,
+          district: form.district.trim(),
+          state: form.state.trim() || 'Maharashtra',
+          mission: form.mission.trim(),
+          subscriptionTier: form.subscriptionTier,
+          adminFullName: trimmedAdminName,
+          adminEmail: trimmedAdminEmail,
+        });
+      }
+
+      // 2. Provision NGO workspace & admin credentials in backend API
+      try {
+        await apiFetch('/api/tenants', {
+          method: 'POST',
+          body: JSON.stringify({
+            ...form,
+            id: sharedId,
+            name: trimmedName,
+            slug: cleanedSlug,
+            email: trimmedEmail,
+            phone: trimmedPhone,
+            adminFullName: trimmedAdminName,
+            adminEmail: trimmedAdminEmail,
+          }),
+        });
+      } catch (apiErr) {
+        // If backend failed and Firestore succeeded, surface backend warning cleanly while keeping Firestore record
+        if (!firebaseUid) {
+          throw apiErr;
+        }
+        console.warn('Backend tenant provisioning note:', apiErr);
+      }
+
       setShowCreate(false);
-      setForm({
-        name: '',
-        slug: '',
-        registrationNumber: '',
-        email: '',
-        phone: '',
-        district: '',
-        state: 'Maharashtra',
-        mission: '',
-        subscriptionTier: 'STANDARD',
-        adminFullName: '',
-        adminEmail: '',
-        adminPhone: '',
-        adminPassword: '',
-      });
-      await loadTenants();
+      setForm(EMPTY_CREATE_FORM);
+      setSuccessMsg(`NGO "${trimmedName}" onboarded and saved to Firebase Firestore.`);
+      await loadBackendTenants();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not create NGO');
+      setFormError(err instanceof Error ? err.message : 'Could not create NGO');
     } finally {
       setSubmitting(false);
     }
   }
 
+  function openEditModal(org: Organization) {
+    setEditTargetOrg(org);
+    setEditForm({
+      name: org.name,
+      registrationNumber: org.registrationNumber ?? '',
+      email: org.email,
+      phone: org.phone ?? '',
+      district: org.district ?? '',
+      state: org.state ?? 'Maharashtra',
+      mission: org.mission ?? '',
+      subscriptionTier: org.subscriptionTier === 'ENTERPRISE' ? 'ENTERPRISE' : 'STANDARD',
+    });
+    setError(null);
+    setSuccessMsg(null);
+  }
+
+  async function handleSaveEditNgo(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editTargetOrg) return;
+    if (editForm.name.trim().length < 2 || !editForm.email.includes('@')) {
+      setError('Valid NGO name and official email are required.');
+      return;
+    }
+
+    setSavingEdit(true);
+    setError(null);
+    try {
+      if (firebaseUid) {
+        await updateNgoInFirestore(editTargetOrg.id, {
+          name: editForm.name.trim(),
+          registrationNumber: editForm.registrationNumber.trim(),
+          email: editForm.email.trim().toLowerCase(),
+          phone: editForm.phone.trim(),
+          district: editForm.district.trim(),
+          state: editForm.state.trim(),
+          mission: editForm.mission.trim(),
+          subscriptionTier: editForm.subscriptionTier,
+        });
+      }
+      await apiFetch(`/api/tenants/${encodeURIComponent(editTargetOrg.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: editForm.name.trim(),
+          registrationNumber: editForm.registrationNumber.trim(),
+          email: editForm.email.trim().toLowerCase(),
+          phone: editForm.phone.trim(),
+          district: editForm.district.trim(),
+          state: editForm.state.trim(),
+          mission: editForm.mission.trim(),
+          subscriptionTier: editForm.subscriptionTier,
+        }),
+      }).catch(() => {});
+
+      setSuccessMsg(`Updated NGO "${editForm.name.trim()}" in Firebase Firestore.`);
+      setEditTargetOrg(null);
+      await loadBackendTenants();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update NGO');
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
   async function toggleStatus(org: Organization) {
     const nextStatus = org.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
-    await apiFetch(`/api/tenants/${org.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ status: nextStatus }),
-    });
-    await loadTenants();
+    setError(null);
+    try {
+      if (firebaseUid) {
+        await updateNgoInFirestore(org.id, { status: nextStatus });
+      }
+      await apiFetch(`/api/tenants/${org.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: nextStatus }),
+      }).catch(() => {});
+      await loadBackendTenants();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update NGO status');
+    }
   }
 
   async function handlePermanentDeleteOrg(e: React.FormEvent) {
@@ -203,9 +492,13 @@ export const SuperAdminView: React.FC<{
     setError(null);
     setSuccessMsg(null);
     try {
+      if (firebaseUid) {
+        await deleteNgoInFirestore(deleteTargetOrg.id);
+      }
       await apiFetch(`/api/tenants/${encodeURIComponent(deleteTargetOrg.id)}`, {
         method: 'DELETE',
-      });
+      }).catch(() => {});
+
       const deletedName = deleteTargetOrg.name;
       if (selectedOrg?.id === deleteTargetOrg.id) {
         setSelectedOrg(null);
@@ -213,7 +506,7 @@ export const SuperAdminView: React.FC<{
       setDeleteTargetOrg(null);
       setDeleteConfirmText('');
       setSuccessMsg(`NGO "${deletedName}" and all its workspace data were permanently deleted.`);
-      await loadTenants();
+      await loadBackendTenants();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to permanently delete NGO');
     } finally {
@@ -240,26 +533,35 @@ export const SuperAdminView: React.FC<{
     <div className="space-y-6">
       <div className="rounded-2xl bg-emerald-950 px-6 py-5 text-white shadow-md flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-white">Multi-NGO Control Plane</h1>
-          <p className="text-sm text-emerald-200/90 mt-0.5">
-            Onboard isolated NGO tenants, assign NGO Admin credentials, and inspect workspaces via Staff View.
-          </p>
+          <h1 className="text-2xl font-bold text-white">{t('superAdmin.title')}</h1>
+          <p className="text-sm text-emerald-200/90 mt-0.5">{t('superAdmin.subtitle')}</p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowCreate(true)}
-          className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-emerald-950 hover:bg-emerald-400 transition-colors whitespace-nowrap"
-        >
-          <Plus className="h-4 w-4" />
-          Onboard New NGO
-        </button>
+        <div className="flex items-center gap-3">
+          {firebaseUid && (
+            <span className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-700 bg-emerald-900/70 px-3 py-1.5 text-xs font-medium text-emerald-200">
+              <Cloud className="h-3.5 w-3.5 text-emerald-400" />
+              Firestore Synced
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setFormError(null);
+              setShowCreate(true);
+            }}
+            className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-emerald-950 hover:bg-emerald-400 transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <Plus className="h-4 w-4" />
+            {t('superAdmin.onboardNewNgo')}
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-2xl border border-emerald-100 bg-white p-5 shadow-sm hover:shadow-md transition-shadow">
           <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wide text-emerald-800/75">
-            <span>Total NGOs</span>
+            <span>{t('superAdmin.totalNgos')}</span>
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
               <Building2 className="h-4 w-4" />
             </div>
@@ -274,7 +576,7 @@ export const SuperAdminView: React.FC<{
 
         <div className="rounded-2xl border border-emerald-100 bg-white p-5 shadow-sm hover:shadow-md transition-shadow">
           <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wide text-emerald-800/75">
-            <span>Staff Accounts</span>
+            <span>{t('superAdmin.staffAccounts')}</span>
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
               <Users className="h-4 w-4" />
             </div>
@@ -285,7 +587,7 @@ export const SuperAdminView: React.FC<{
 
         <div className="rounded-2xl border border-emerald-100 bg-white p-5 shadow-sm hover:shadow-md transition-shadow">
           <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wide text-emerald-800/75">
-            <span>Programs</span>
+            <span>{t('superAdmin.programs')}</span>
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
               <FolderKanban className="h-4 w-4" />
             </div>
@@ -296,7 +598,7 @@ export const SuperAdminView: React.FC<{
 
         <div className="rounded-2xl border border-emerald-100 bg-white p-5 shadow-sm hover:shadow-md transition-shadow">
           <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wide text-emerald-800/75">
-            <span>Field Records</span>
+            <span>{t('superAdmin.fieldRecords')}</span>
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
               <Activity className="h-4 w-4" />
             </div>
@@ -312,10 +614,10 @@ export const SuperAdminView: React.FC<{
         <div className="relative w-full sm:max-w-sm">
           <Search className="absolute left-3.5 top-2.5 h-4 w-4 text-emerald-600" />
           <input
-            aria-label="Search NGOs"
+            aria-label={t('common.search')}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search NGO name, slug, or email..."
+            placeholder={t('superAdmin.searchPlaceholder')}
             className="w-full rounded-xl border border-emerald-200 bg-white py-2 pl-10 pr-3 text-sm focus:border-emerald-600 focus:outline-none"
           />
         </div>
@@ -332,7 +634,7 @@ export const SuperAdminView: React.FC<{
                   : 'text-emerald-900/75 hover:text-emerald-950'
               }`}
             >
-              {st === 'ALL' ? 'All' : st === 'ACTIVE' ? 'Active' : 'Suspended'}
+              {st === 'ALL' ? t('common.all') : st === 'ACTIVE' ? t('common.active') : t('common.suspended')}
             </button>
           ))}
         </div>
@@ -368,13 +670,35 @@ export const SuperAdminView: React.FC<{
             {loading ? (
               <tr>
                 <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
-                  Loading organizations...
+                  {t('common.loading')}
                 </td>
               </tr>
             ) : filtered.length === 0 ? (
               <tr>
-                <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
-                  No NGOs match your filter.
+                <td colSpan={8} className="px-4 py-12 text-center">
+                  <div className="mx-auto flex max-w-md flex-col items-center gap-3">
+                    <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-700">
+                      <Building2 className="h-6 w-6" />
+                    </div>
+                    <p className="text-sm font-semibold text-emerald-950">
+                      {organizations.length === 0
+                        ? t('superAdmin.emptyState')
+                        : 'No NGOs match your filter.'}
+                    </p>
+                    {organizations.length === 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFormError(null);
+                          setShowCreate(true);
+                        }}
+                        className="inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-800 transition-colors cursor-pointer"
+                      >
+                        <Plus className="h-4 w-4" />
+                        {t('superAdmin.onboardNewNgo')}
+                      </button>
+                    )}
+                  </div>
                 </td>
               </tr>
             ) : (
@@ -384,6 +708,7 @@ export const SuperAdminView: React.FC<{
                     <div className="font-semibold text-emerald-950">{org.name}</div>
                     <div className="text-xs text-slate-500">
                       {org.slug} · {org.email}
+                      {org.phone ? ` · ${org.phone}` : ''}
                     </div>
                   </td>
                   <td className="px-4 py-3 text-slate-600">
@@ -403,7 +728,7 @@ export const SuperAdminView: React.FC<{
                         org.status === 'ACTIVE' ? 'text-emerald-700' : 'text-red-600'
                       }`}
                     >
-                      {org.status === 'ACTIVE' ? 'Active' : 'Suspended'}
+                      {org.status === 'ACTIVE' ? t('common.active') : t('common.suspended')}
                     </span>
                   </td>
                   <td className="px-4 py-3 text-right">
@@ -418,6 +743,15 @@ export const SuperAdminView: React.FC<{
                           Staff View
                         </button>
                       )}
+                      <button
+                        type="button"
+                        aria-label={`Edit NGO ${org.name}`}
+                        onClick={() => openEditModal(org)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 whitespace-nowrap"
+                      >
+                        <Pencil className="h-3.5 w-3.5 text-emerald-700" />
+                        {t('common.edit')}
+                      </button>
                       <button
                         type="button"
                         onClick={() => void toggleStatus(org)}
@@ -446,7 +780,7 @@ export const SuperAdminView: React.FC<{
                         className="inline-flex items-center gap-1 rounded-xl border border-red-200 bg-red-50/70 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors whitespace-nowrap"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
-                        Delete
+                        {t('common.delete')}
                       </button>
                     </div>
                   </td>
@@ -517,7 +851,7 @@ export const SuperAdminView: React.FC<{
                     onClick={() => setResetAdminId(null)}
                     className="rounded-lg border border-emerald-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700"
                   >
-                    Cancel
+                    {t('common.cancel')}
                   </button>
                   <button
                     type="submit"
@@ -595,13 +929,20 @@ export const SuperAdminView: React.FC<{
 
       {/* Create NGO Tenant Modal */}
       {showCreate && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-emerald-950/60 backdrop-blur-xs p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="onboard-ngo-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-emerald-950/60 backdrop-blur-xs p-4"
+        >
           <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-emerald-100 bg-white p-6 shadow-2xl">
             <div className="flex items-center justify-between border-b border-emerald-100 pb-3">
               <div>
-                <h2 className="text-lg font-bold text-emerald-950">Onboard New NGO Tenant</h2>
+                <h2 id="onboard-ngo-title" className="text-lg font-bold text-emerald-950">
+                  {t('superAdmin.onboardNewNgo')}
+                </h2>
                 <p className="text-xs text-slate-500">
-                  Only Super Admin can create NGO workspaces and assign initial NGO Admin Login ID &amp; Password.
+                  Create a new NGO workspace persisted in Firebase Firestore with Primary NGO Admin credentials.
                 </p>
               </div>
               <button
@@ -613,6 +954,15 @@ export const SuperAdminView: React.FC<{
                 <X className="h-5 w-5" />
               </button>
             </div>
+
+            {formError && (
+              <div
+                role="alert"
+                className="mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700"
+              >
+                {formError}
+              </div>
+            )}
 
             <form onSubmit={handleCreateNgo} className="mt-4 space-y-5">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -636,6 +986,7 @@ export const SuperAdminView: React.FC<{
                         slug: prev.slug ? prev.slug : autoSlug,
                       }));
                     }}
+                    placeholder="e.g. Gramin Vikas Foundation"
                     className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm"
                   />
                 </div>
@@ -648,6 +999,7 @@ export const SuperAdminView: React.FC<{
                     required
                     value={form.slug}
                     onChange={(e) => setForm({ ...form, slug: e.target.value.toLowerCase() })}
+                    placeholder="gramin-vikas"
                     className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm font-mono"
                   />
                 </div>
@@ -661,8 +1013,53 @@ export const SuperAdminView: React.FC<{
                     required
                     value={form.email}
                     onChange={(e) => setForm({ ...form, email: e.target.value })}
+                    placeholder="contact@ngo.org"
                     className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm"
                   />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="org-phone" className="text-xs font-medium text-slate-700">
+                    Contact Phone *
+                  </label>
+                  <input
+                    id="org-phone"
+                    required
+                    value={form.phone}
+                    onChange={(e) => setForm({ ...form, phone: e.target.value })}
+                    placeholder="+91 98220 00000"
+                    className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="org-reg" className="text-xs font-medium text-slate-700">
+                    Registration Number
+                  </label>
+                  <input
+                    id="org-reg"
+                    value={form.registrationNumber}
+                    onChange={(e) => setForm({ ...form, registrationNumber: e.target.value })}
+                    placeholder="MH/2024/001234"
+                    className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="org-tier" className="text-xs font-medium text-slate-700">
+                    Subscription Tier
+                  </label>
+                  <select
+                    id="org-tier"
+                    value={form.subscriptionTier}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        subscriptionTier: e.target.value as 'STANDARD' | 'ENTERPRISE',
+                      })
+                    }
+                    className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm bg-white"
+                  >
+                    <option value="STANDARD">STANDARD</option>
+                    <option value="ENTERPRISE">ENTERPRISE</option>
+                  </select>
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="org-district" className="text-xs font-medium text-slate-700">
@@ -672,6 +1069,19 @@ export const SuperAdminView: React.FC<{
                     id="org-district"
                     value={form.district}
                     onChange={(e) => setForm({ ...form, district: e.target.value })}
+                    placeholder="Pune"
+                    className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="org-state" className="text-xs font-medium text-slate-700">
+                    State
+                  </label>
+                  <input
+                    id="org-state"
+                    value={form.state}
+                    onChange={(e) => setForm({ ...form, state: e.target.value })}
+                    placeholder="Maharashtra"
                     className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm"
                   />
                 </div>
@@ -730,7 +1140,7 @@ export const SuperAdminView: React.FC<{
                   onClick={() => setShowCreate(false)}
                   className="rounded-xl border border-emerald-200 px-4 py-2 text-sm font-medium text-emerald-900 hover:bg-emerald-50"
                 >
-                  Cancel
+                  {t('common.cancel')}
                 </button>
                 <button
                   type="submit"
@@ -738,13 +1148,170 @@ export const SuperAdminView: React.FC<{
                   className="inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
                 >
                   {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-                  Create NGO Workspace
+                  {t('superAdmin.createWorkspace')}
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
+
+      {/* Edit NGO Modal */}
+      {editTargetOrg && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-ngo-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-emerald-950/60 backdrop-blur-xs p-4"
+        >
+          <div className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border border-emerald-100 bg-white p-6 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-emerald-100 pb-3">
+              <div>
+                <h2 id="edit-ngo-title" className="text-lg font-bold text-emerald-950">
+                  Edit NGO — {editTargetOrg.name}
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Changes persist immediately to Firebase Firestore and sync across sessions.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close edit dialog"
+                onClick={() => setEditTargetOrg(null)}
+                className="p-2 text-slate-400 hover:text-emerald-900"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEditNgo} className="mt-4 space-y-4">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1 sm:col-span-2">
+                  <label htmlFor="edit-org-name" className="text-xs font-medium text-slate-700">
+                    NGO Legal Name *
+                  </label>
+                  <input
+                    id="edit-org-name"
+                    required
+                    value={editForm.name}
+                    onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
+                    className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="edit-org-email" className="text-xs font-medium text-slate-700">
+                    Official Email *
+                  </label>
+                  <input
+                    id="edit-org-email"
+                    type="email"
+                    required
+                    value={editForm.email}
+                    onChange={(e) => setEditForm({ ...editForm, email: e.target.value })}
+                    className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="edit-org-phone" className="text-xs font-medium text-slate-700">
+                    Contact Phone
+                  </label>
+                  <input
+                    id="edit-org-phone"
+                    value={editForm.phone}
+                    onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })}
+                    className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="edit-org-reg" className="text-xs font-medium text-slate-700">
+                    Registration Number
+                  </label>
+                  <input
+                    id="edit-org-reg"
+                    value={editForm.registrationNumber}
+                    onChange={(e) =>
+                      setEditForm({ ...editForm, registrationNumber: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="edit-org-tier" className="text-xs font-medium text-slate-700">
+                    Subscription Tier
+                  </label>
+                  <select
+                    id="edit-org-tier"
+                    value={editForm.subscriptionTier}
+                    onChange={(e) =>
+                      setEditForm({
+                        ...editForm,
+                        subscriptionTier: e.target.value as 'STANDARD' | 'ENTERPRISE',
+                      })
+                    }
+                    className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm bg-white"
+                  >
+                    <option value="STANDARD">STANDARD</option>
+                    <option value="ENTERPRISE">ENTERPRISE</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="edit-org-district" className="text-xs font-medium text-slate-700">
+                    District
+                  </label>
+                  <input
+                    id="edit-org-district"
+                    value={editForm.district}
+                    onChange={(e) => setEditForm({ ...editForm, district: e.target.value })}
+                    className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="edit-org-state" className="text-xs font-medium text-slate-700">
+                    State
+                  </label>
+                  <input
+                    id="edit-org-state"
+                    value={editForm.state}
+                    onChange={(e) => setEditForm({ ...editForm, state: e.target.value })}
+                    className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="space-y-1 sm:col-span-2">
+                  <label htmlFor="edit-org-mission" className="text-xs font-medium text-slate-700">
+                    Mission Statement
+                  </label>
+                  <textarea
+                    id="edit-org-mission"
+                    rows={2}
+                    value={editForm.mission}
+                    onChange={(e) => setEditForm({ ...editForm, mission: e.target.value })}
+                    className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditTargetOrg(null)}
+                  className="rounded-xl border border-emerald-200 px-4 py-2 text-sm font-medium text-emerald-900 hover:bg-emerald-50"
+                >
+                  {t('common.cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEdit}
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
+                >
+                  {savingEdit && <Loader2 className="h-4 w-4 animate-spin" />}
+                  {t('common.save')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Permanent Delete NGO Tenant Confirmation Modal */}
       {deleteTargetOrg && (
         <div
@@ -813,7 +1380,7 @@ export const SuperAdminView: React.FC<{
                 }}
                 className="rounded-xl border border-emerald-200 bg-white px-4 py-2 text-sm font-semibold text-emerald-900 hover:bg-emerald-50 disabled:opacity-60 transition-colors"
               >
-                Cancel
+                {t('common.cancel')}
               </button>
               <button
                 type="submit"

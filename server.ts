@@ -12,6 +12,25 @@ async function startServer() {
   app.use(express.json({ limit: '15mb' }));
 
   app.use('/api', apiRouter);
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
+  });
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.path.startsWith('/api')) {
+      const msg = err instanceof Error ? err.message : 'Internal server error';
+      console.error(`API error on ${req.method} ${req.originalUrl}:`, err);
+      if (msg.includes('FOREIGN KEY constraint failed')) {
+        res.status(400).json({
+          error:
+            'A referenced record (organization, project, activity, village, or user) no longer exists. Please refresh the page and try again.',
+        });
+        return;
+      }
+      res.status(500).json({ error: msg });
+      return;
+    }
+    next(err);
+  });
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

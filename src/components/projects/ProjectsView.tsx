@@ -1,6 +1,24 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, FolderPlus, Loader2, Lock, MapPin, Pencil, Plus, Target, Trash2, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Download,
+  FileSpreadsheet,
+  FolderPlus,
+  Loader2,
+  Lock,
+  MapPin,
+  Pencil,
+  Plus,
+  Target,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { apiFetch } from '../../lib/api';
+import { downloadMasterTemplate, type MasterSheetKind } from '../../utils/projectsBulkExcel';
+import { formatDateDDMMYYYY } from '../../utils/dateFormat';
+import { DateInputDDMMYYYY } from '../common/DateInputDDMMYYYY';
+import { ProjectsBulkImportModal } from './ProjectsBulkImportModal';
 import {
   LEADERSHIP_ROLES,
   type Activity,
@@ -31,6 +49,7 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [updatingActivity, setUpdatingActivity] = useState(false);
   const [updatingTarget, setUpdatingTarget] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [bulkModalKind, setBulkModalKind] = useState<MasterSheetKind | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<{
     type: 'project' | 'activity';
     id: string;
@@ -397,26 +416,111 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
       )}
 
-      <div className="flex flex-wrap gap-2 border-b border-emerald-200/70 pb-2.5">
-        {[
-          { id: 'projects' as const, label: `Projects & Activities (${projects.length})` },
-          { id: 'targets' as const, label: `Indicators & Targets (${targets.length})` },
-          { id: 'geography' as const, label: `Assigned Villages (${villages.length})` },
-        ].map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setTab(t.id)}
-            className={`rounded-xl px-4 py-2 text-sm font-semibold transition-colors whitespace-nowrap ${
-              tab === t.id
-                ? 'bg-emerald-700 text-white shadow-xs'
-                : 'text-emerald-900/75 hover:bg-emerald-100/70 hover:text-emerald-950'
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-emerald-200/70 pb-3">
+        <div className="flex flex-wrap gap-2">
+          {[
+            { id: 'projects' as const, label: `Projects & Activities (${projects.length})` },
+            { id: 'targets' as const, label: `Indicators & Targets (${targets.length})` },
+            { id: 'geography' as const, label: `Assigned Villages (${villages.length})` },
+          ].map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id)}
+              className={`rounded-xl px-4 py-2 text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                tab === t.id
+                  ? 'bg-emerald-700 text-white shadow-xs'
+                  : 'text-emerald-900/75 hover:bg-emerald-100/70 hover:text-emerald-950'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        {canEdit && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => downloadMasterTemplate(tab)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-50 transition-colors cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5 text-emerald-700" />
+              {tab === 'projects'
+                ? 'Projects Template (.xlsx)'
+                : tab === 'targets'
+                  ? 'Targets Template (.xlsx)'
+                  : 'Villages Template (.xlsx)'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setBulkModalKind(tab)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 transition-colors cursor-pointer"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Upload Excel / CSV
+            </button>
+          </div>
+        )}
       </div>
+
+      {canEdit && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-emerald-200/80 bg-emerald-50/70 px-4 py-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <FileSpreadsheet className="h-5 w-5 text-emerald-700 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-emerald-950">
+                Excel Templates &amp; Bulk Upload for All 3 Sheets (No Manual Entry Needed)
+              </div>
+              <div className="text-xs text-emerald-800/85">
+                Download individual templates or the combined 3-sheet master workbook, fill in Excel, and upload directly.
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => downloadMasterTemplate('projects')}
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-emerald-900 hover:bg-emerald-100/70 transition-colors cursor-pointer"
+            >
+              <Download className="h-3 w-3 text-emerald-700" />
+              Projects &amp; Activities
+            </button>
+            <button
+              type="button"
+              onClick={() => downloadMasterTemplate('targets')}
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-emerald-900 hover:bg-emerald-100/70 transition-colors cursor-pointer"
+            >
+              <Download className="h-3 w-3 text-emerald-700" />
+              Indicators &amp; Targets
+            </button>
+            <button
+              type="button"
+              onClick={() => downloadMasterTemplate('geography')}
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-emerald-900 hover:bg-emerald-100/70 transition-colors cursor-pointer"
+            >
+              <Download className="h-3 w-3 text-emerald-700" />
+              Assigned Villages
+            </button>
+            <button
+              type="button"
+              onClick={() => downloadMasterTemplate('all')}
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-700 bg-emerald-950 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-900 transition-colors cursor-pointer"
+            >
+              <Download className="h-3 w-3 text-emerald-300" />
+              All 3 Sheets (.xlsx)
+            </button>
+            <button
+              type="button"
+              onClick={() => setBulkModalKind('all')}
+              className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-800 transition-colors cursor-pointer"
+            >
+              <Upload className="h-3 w-3" />
+              Upload Data
+            </button>
+          </div>
+        </div>
+      )}
 
       {loading ? (
         <div className="text-sm text-slate-500">Loading workspace projects...</div>
@@ -570,7 +674,7 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                         {[p.sector, p.donorName].filter(Boolean).join(' · ') || '—'}
                       </td>
                       <td className="px-4 py-3 text-xs tabular-nums text-slate-600">
-                        {p.startDate} → {p.endDate || 'Ongoing'}
+                        {formatDateDDMMYYYY(p.startDate)} → {p.endDate ? formatDateDDMMYYYY(p.endDate) : 'Ongoing'}
                       </td>
                       <td className="px-4 py-3 text-right tabular-nums font-medium text-slate-800">
                         {p.totalBudget.toLocaleString('en-IN')}
@@ -788,19 +892,18 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                   >
                     Period From *
                   </label>
-                  <input
+                  <DateInputDDMMYYYY
                     id="tgt-period-from"
                     required
-                    type="date"
                     aria-label="Target Period From"
                     value={tgtForm.periodStart}
-                    onChange={(e) =>
+                    onChange={(iso) =>
                       setTgtForm((prev) => ({
                         ...prev,
-                        periodStart: e.target.value,
+                        periodStart: iso,
                         periodEnd:
-                          prev.periodEnd && prev.periodEnd < e.target.value
-                            ? e.target.value
+                          prev.periodEnd && iso && prev.periodEnd < iso
+                            ? iso
                             : prev.periodEnd,
                       }))
                     }
@@ -814,14 +917,13 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                   >
                     Period To *
                   </label>
-                  <input
+                  <DateInputDDMMYYYY
                     id="tgt-period-to"
                     required
-                    type="date"
                     min={tgtForm.periodStart || undefined}
                     aria-label="Target Period To"
                     value={tgtForm.periodEnd}
-                    onChange={(e) => setTgtForm({ ...tgtForm, periodEnd: e.target.value })}
+                    onChange={(iso) => setTgtForm({ ...tgtForm, periodEnd: iso })}
                     className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-emerald-950"
                   />
                 </div>
@@ -881,7 +983,7 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                         {t.targetBeneficiaries.toLocaleString('en-IN')}
                       </td>
                       <td className="px-4 py-3 text-xs tabular-nums text-slate-500 whitespace-nowrap">
-                        {t.periodStart} → {t.periodEnd}
+                        {formatDateDDMMYYYY(t.periodStart)} → {formatDateDDMMYYYY(t.periodEnd)}
                       </td>
                       {canEdit && (
                         <td className="px-4 py-3 text-right whitespace-nowrap">
@@ -1407,20 +1509,20 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                   >
                     Period From *
                   </label>
-                  <input
+                  <DateInputDDMMYYYY
                     id="edit-tgt-period-from"
                     required
-                    type="date"
+                    aria-label="Edit Target Period From"
                     value={editingTarget.periodStart}
-                    onChange={(e) =>
+                    onChange={(iso) =>
                       setEditingTarget((prev) =>
                         prev
                           ? {
                               ...prev,
-                              periodStart: e.target.value,
+                              periodStart: iso,
                               periodEnd:
-                                prev.periodEnd && prev.periodEnd < e.target.value
-                                  ? e.target.value
+                                prev.periodEnd && iso && prev.periodEnd < iso
+                                  ? iso
                                   : prev.periodEnd,
                             }
                           : null
@@ -1436,14 +1538,14 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                   >
                     Period To *
                   </label>
-                  <input
+                  <DateInputDDMMYYYY
                     id="edit-tgt-period-to"
                     required
-                    type="date"
                     min={editingTarget.periodStart || undefined}
+                    aria-label="Edit Target Period To"
                     value={editingTarget.periodEnd}
-                    onChange={(e) =>
-                      setEditingTarget({ ...editingTarget, periodEnd: e.target.value })
+                    onChange={(iso) =>
+                      setEditingTarget({ ...editingTarget, periodEnd: iso })
                     }
                     className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950 focus:border-emerald-600 focus:outline-none"
                   />
@@ -1529,6 +1631,16 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
             </div>
           </div>
         </div>
+      )}
+      {bulkModalKind && (
+        <ProjectsBulkImportModal
+          kind={bulkModalKind}
+          onClose={() => setBulkModalKind(null)}
+          onImported={(msg) => {
+            setSuccessMsg(msg);
+            void loadAll();
+          }}
+        />
       )}
     </div>
   );
