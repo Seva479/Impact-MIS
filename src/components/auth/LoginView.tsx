@@ -55,21 +55,53 @@ export const LoginView: React.FC<{
     setError(null);
     setGoogleLoading(true);
     try {
-      const { accessToken } = await signInSuperAdminWithGoogle();
-      const res = await fetch('/api/auth/google-super-admin', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-      });
-      const body = (await res.json().catch(() => null)) as
-        | { token?: string; user?: AuthUser; error?: string }
-        | null;
+      const { accessToken, idToken } = await signInSuperAdminWithGoogle();
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      };
+      if (accessToken) {
+        headers.Authorization = `Bearer ${accessToken}`;
+      }
+
+      let res: Response | null = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        res = await fetch('/api/auth/google-super-admin', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers,
+          body: JSON.stringify({ idToken }),
+        });
+        if (res.status !== 502 && res.status !== 503 && res.status !== 504) {
+          break;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 1200));
+      }
+
+      if (!res) {
+        throw new Error('Unable to reach the authentication server. Please retry.');
+      }
+
+      const contentType = res.headers.get('content-type') || '';
+      const body = contentType.includes('application/json')
+        ? ((await res.json().catch(() => null)) as
+            | { token?: string; user?: AuthUser; error?: string }
+            | null)
+        : null;
 
       if (!res.ok || !body?.token || !body?.user) {
-        throw new Error(body?.error || 'Google Super Admin sign-in failed');
+        if (body?.error) {
+          throw new Error(body.error);
+        }
+        if (res.status === 502 || res.status === 503 || res.status === 504) {
+          throw new Error('The server is waking up or temporarily busy. Please click Sign in again.');
+        }
+        if (contentType.includes('text/html') || res.status === 404 || res.status === 405) {
+          throw new Error(
+            'Backend API server is not reachable on this URL. Please re-publish the app so the Node.js server is active.'
+          );
+        }
+        throw new Error(`Google Super Admin sign-in failed (HTTP ${res.status}). Please retry.`);
       }
 
       setAuthToken(body.token);
@@ -78,6 +110,10 @@ export const LoginView: React.FC<{
       const msg = err instanceof Error ? err.message : 'Google Sign-In was cancelled or failed';
       if (msg.includes('popup-closed-by-user')) {
         setError('Google Sign-In popup was closed before completing authentication.');
+      } else if (msg.includes('auth/unauthorized-domain')) {
+        setError(
+          'This domain is not yet added to Firebase Authorized Domains. Add this domain in Firebase Console → Authentication → Settings → Authorized domains.'
+        );
       } else {
         setError(msg);
       }

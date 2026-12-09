@@ -13,7 +13,8 @@ const SUPER_ADMIN_GOOGLE_SCOPES = [
 let cachedGoogleAccessToken: string | null = null;
 
 export async function signInSuperAdminWithGoogle(): Promise<{
-  accessToken: string;
+  accessToken: string | null;
+  idToken: string;
   email: string;
   displayName: string;
 }> {
@@ -24,15 +25,17 @@ export async function signInSuperAdminWithGoogle(): Promise<{
   const result = await signInWithPopup(auth, provider);
   const credential = GoogleAuthProvider.credentialFromResult(result);
   const accessToken = credential?.accessToken ?? null;
+  const idToken = await result.user.getIdToken(true);
 
-  if (!accessToken) {
-    throw new Error('Google Sign-In did not return an access token. Please try again.');
+  if (!idToken && !accessToken) {
+    throw new Error('Google Sign-In did not return a verification token. Please try again.');
   }
 
   cachedGoogleAccessToken = accessToken;
 
   return {
     accessToken,
+    idToken,
     email: result.user.email ?? '',
     displayName: result.user.displayName ?? 'Super Admin',
   };

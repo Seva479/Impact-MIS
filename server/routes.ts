@@ -19,6 +19,7 @@ import {
 import {
   assertStaffAreaAccess,
   db,
+  ensureSuperAdminGoogleAccount,
   getUserScopeFilter,
   loadActiveUserById,
   seedDatabaseIfEmpty,
@@ -213,38 +214,95 @@ apiRouter.post('/auth/login', (req, res) => {
   res.json({ token, user });
 });
 
+async function verifyGoogleIdentityForSuperAdmin(
+  googleAccessToken: string,
+  firebaseIdToken: string
+): Promise<{ email: string; name?: string } | { error: string; status: number }> {
+  let lastError = 'Google token verification failed. Please sign in again.';
+
+  // 1. Try Google OAuth userinfo verification when accessToken is provided
+  if (googleAccessToken) {
+    try {
+      const infoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${googleAccessToken}` },
+      });
+      if (infoRes.ok) {
+        const profile = (await infoRes.json()) as {
+          email?: string;
+          email_verified?: boolean;
+          name?: string;
+        };
+        const email = String(profile.email ?? '').trim().toLowerCase();
+        if (email && profile.email_verified === true) {
+          return { email, name: profile.name };
+        }
+        lastError = 'Verified Google email address is required for Super Admin access.';
+      }
+    } catch (err) {
+      console.warn('Google userinfo check failed, attempting Firebase ID token fallback:', err);
+    }
+  }
+
+  // 2. Verify Firebase Auth ID token via Google Identity Toolkit
+  if (firebaseIdToken) {
+    const apiKey = readFirebaseWebApiKey();
+    if (apiKey) {
+      try {
+        const verifyRes = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ idToken: firebaseIdToken }),
+          }
+        );
+        if (verifyRes.ok) {
+          const body = (await verifyRes.json()) as {
+            users?: Array<{ email?: string; emailVerified?: boolean; displayName?: string }>;
+          };
+          const fbUser = body.users?.[0];
+          const email = String(fbUser?.email ?? '').trim().toLowerCase();
+          if (email && fbUser?.emailVerified === true) {
+            return { email, name: fbUser.displayName };
+          }
+          return {
+            status: 403,
+            error: 'Verified Google email address is required for Super Admin access.',
+          };
+        }
+      } catch (err) {
+        console.error('Firebase ID token verification error:', err);
+      }
+    }
+  }
+
+  return { status: 401, error: lastError };
+}
+
 apiRouter.post('/auth/google-super-admin', async (req, res) => {
   const authHeader = req.headers.authorization;
   const googleAccessToken =
     authHeader && authHeader.startsWith('Bearer ')
       ? authHeader.slice('Bearer '.length).trim()
       : '';
+  const firebaseIdToken = String(req.body?.idToken ?? '').trim();
 
-  if (!googleAccessToken) {
-    res.status(401).json({ error: 'Missing Google access token' });
+  if (!googleAccessToken && !firebaseIdToken) {
+    res.status(401).json({ error: 'Missing Google sign-in token' });
     return;
   }
 
   try {
-    const infoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-      headers: { Authorization: `Bearer ${googleAccessToken}` },
-    });
-    if (!infoRes.ok) {
-      res.status(401).json({ error: 'Google token verification failed. Please sign in again.' });
+    const identity = await verifyGoogleIdentityForSuperAdmin(googleAccessToken, firebaseIdToken);
+    if ('error' in identity) {
+      res.status(identity.status).json({ error: identity.error });
       return;
     }
 
-    const profile = (await infoRes.json()) as {
-      email?: string;
-      email_verified?: boolean;
-      name?: string;
-    };
+    const { email, name } = identity;
 
-    const email = String(profile.email ?? '').trim().toLowerCase();
-    if (!email || profile.email_verified !== true) {
-      res.status(403).json({ error: 'Verified Google email address is required for Super Admin access.' });
-      return;
-    }
+    // Ensure configured Super Admin account is always present even after fresh container init
+    ensureSuperAdminGoogleAccount();
 
     const row = db
       .prepare(
@@ -259,9 +317,9 @@ apiRouter.post('/auth/google-super-admin', async (req, res) => {
       return;
     }
 
-    if (profile.name && row.full_name === 'Platform Super Admin') {
+    if (name && row.full_name === 'Platform Super Admin') {
       db.prepare(`UPDATE users SET full_name = ? WHERE id = ?`).run(
-        String(profile.name).trim(),
+        String(name).trim(),
         row.id
       );
     }
