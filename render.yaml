@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: impactmis
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: SUPER_ADMIN_EMAIL
+        value: seva.ecology@gmail.com
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: GEMINI_API_KEY
+        sync: false
