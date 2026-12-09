@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { FINANCE_ROLES, type AuthUser, type SystemRole } from '../src/types/mis';
+import { FINANCE_ROLES, type AuthUser, type SystemRole } from '../src/types/mis.ts';
 
 // 30-day rolling session lifetime; renewed automatically while the user is active
 export const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;

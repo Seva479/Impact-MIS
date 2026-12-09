@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { hashPassword, registerSessionStore, type TokenPayload } from './auth';
-import type { AuthUser, SystemRole } from '../src/types/mis';
+import { hashPassword, registerSessionStore, type TokenPayload } from './auth.ts';
+import type { AuthUser, SystemRole } from '../src/types/mis.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });

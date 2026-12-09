@@ -15,7 +15,7 @@ import {
   verifyPassword,
   verifySessionToken,
   type AuthedRequest,
-} from './auth';
+} from './auth.ts';
 import {
   assertStaffAreaAccess,
   db,
@@ -23,8 +23,8 @@ import {
   loadActiveUserById,
   seedDatabaseIfEmpty,
   uid,
-} from './db';
-import { registerDynamicModuleRoutes } from './dynamicRoutes';
+} from './db.ts';
+import { registerDynamicModuleRoutes } from './dynamicRoutes.ts';
 import {
   buildExcelTemplate,
   computeTargetAttainment,
@@ -34,14 +34,14 @@ import {
   parseExcelBufferToFields,
   validateBulkRows,
   wouldCreateHierarchyCycle,
-} from '../src/utils/misLogic';
+} from '../src/utils/misLogic.ts';
 import {
   FINANCE_ROLES,
   LEADERSHIP_ROLES,
   type AuthUser,
   type FormField,
   type SystemRole,
-} from '../src/types/mis';
+} from '../src/types/mis.ts';
 
 seedDatabaseIfEmpty();
 

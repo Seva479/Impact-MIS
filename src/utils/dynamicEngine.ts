@@ -7,7 +7,7 @@ import type {
   Taluka,
   TargetItem,
   Village,
-} from '../types/mis';
+} from '../types/mis.ts';
 
 export type GeoLevel = 'VILLAGE' | 'TALUKA' | 'DISTRICT' | 'STATE';
 export type FundType = 'RESTRICTED' | 'UNRESTRICTED';

@@ -3,8 +3,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import type { Router } from 'express';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import type { AuthedRequest } from './auth';
-import { assertStaffAreaAccess, db, getUserScopeFilter, uid } from './db';
+import type { AuthedRequest } from './auth.ts';
+import { assertStaffAreaAccess, db, getUserScopeFilter, uid } from './db.ts';
 import {
   buildCustomFormAutoAnalytics,
   buildFieldActivityFormSchema,
@@ -12,8 +12,8 @@ import {
   validateDailyActivityEntry,
   type FundType,
   type GeoLevel,
-} from '../src/utils/dynamicEngine';
-import { FINANCE_ROLES, LEADERSHIP_ROLES, type FormField, type SystemRole } from '../src/types/mis';
+} from '../src/utils/dynamicEngine.ts';
+import { FINANCE_ROLES, LEADERSHIP_ROLES, type FormField, type SystemRole } from '../src/types/mis.ts';
 
 const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });

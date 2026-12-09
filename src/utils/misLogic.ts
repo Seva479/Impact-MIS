@@ -1,5 +1,5 @@
 import * as XLSX from 'xlsx';
-import type { AggregationType, FieldType, FormField } from '../types/mis';
+import type { AggregationType, FieldType, FormField } from '../types/mis.ts';
 
 export interface HierarchyNode {
   id: string;
