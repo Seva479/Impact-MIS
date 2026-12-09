@@ -10,6 +10,10 @@ async function startServer() {
   app.set('trust proxy', true);
   app.use(express.json({ limit: '15mb' }));
 
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
   app.use('/api', apiRouter);
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found' });
@@ -31,7 +35,8 @@ async function startServer() {
     next(err);
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const isProduction = process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER);
+  if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false },
