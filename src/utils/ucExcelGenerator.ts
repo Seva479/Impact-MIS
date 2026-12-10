@@ -1,5 +1,5 @@
 import * as XLSX from 'xlsx';
-import { formatDateDDMMYYYY } from './dateFormat';
+import { formatDateDDMMYYYY } from './dateFormat.ts';
 
 export type UcCategoryKey =
   | 'SALARY_PROGRAM'
