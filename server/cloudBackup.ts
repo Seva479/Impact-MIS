@@ -325,8 +325,8 @@ export function exportWorkspaceChunks(db: DatabaseSync): {
 
     let querySql = `SELECT ${cols.join(', ')} FROM ${tableName}`;
     if (tableName === 'users') {
-      // Only back up NGO-scoped users; Super Admin Google account is bootstrapped automatically
-      querySql += ` WHERE organization_id IS NOT NULL`;
+      // Only back up NGO-scoped users with real credentials (never export locked: placeholders created by cold sync)
+      querySql += ` WHERE organization_id IS NOT NULL AND (password_hash IS NULL OR password_hash NOT LIKE 'locked:%')`;
     }
 
     const rawRows = db.prepare(querySql).all() as Record<string, unknown>[];
@@ -463,23 +463,62 @@ export function restoreWorkspaceChunks(
         const rowId = String(rawRow.id ?? '').trim();
         if (!rowId) continue;
 
-        // If /tenants/sync-from-firestore created a placeholder NGO_ADMIN with a different ID
-        // for the same email on a fresh Render boot, replace the placeholder so the real user ID & password_hash restore cleanly.
-        if (tableName === 'users' && typeof rawRow.email === 'string' && rawRow.email.trim()) {
-          const emailLower = rawRow.email.trim().toLowerCase();
-          const conflict = db
-            .prepare(`SELECT id FROM users WHERE LOWER(email) = ?`)
-            .get(emailLower) as { id: string } | undefined;
-          if (conflict && conflict.id !== rowId) {
-            const hasOwnedForms = db
-              .prepare(`SELECT 1 FROM form_templates WHERE created_by_id = ? LIMIT 1`)
-              .get(conflict.id);
-            const hasOwnedTx = db
-              .prepare(`SELECT 1 FROM financial_transactions WHERE recorded_by_id = ? LIMIT 1`)
-              .get(conflict.id);
-            if (!hasOwnedForms && !hasOwnedTx) {
-              db.prepare(`DELETE FROM users WHERE id = ?`).run(conflict.id);
+        if (tableName === 'users') {
+          const incomingHash = String(rawRow.password_hash ?? '');
+          // Never restore a locked placeholder hash over existing credentials
+          if (incomingHash.startsWith('locked:')) continue;
+
+          // If a placeholder user with a different ID holds the same email, delete the placeholder so the real user ID & password_hash restore cleanly
+          if (typeof rawRow.email === 'string' && rawRow.email.trim()) {
+            const emailLower = rawRow.email.trim().toLowerCase();
+            const conflict = db
+              .prepare(`SELECT id, password_hash FROM users WHERE LOWER(TRIM(email)) = ?`)
+              .get(emailLower) as { id: string; password_hash: string } | undefined;
+            if (conflict && conflict.id !== rowId) {
+              const isPlaceholder = String(conflict.password_hash ?? '').startsWith('locked:');
+              if (isPlaceholder) {
+                db.prepare(`DELETE FROM users WHERE id = ?`).run(conflict.id);
+              } else {
+                const hasOwnedForms = db
+                  .prepare(`SELECT 1 FROM form_templates WHERE created_by_id = ? LIMIT 1`)
+                  .get(conflict.id);
+                const hasOwnedTx = db
+                  .prepare(`SELECT 1 FROM financial_transactions WHERE recorded_by_id = ? LIMIT 1`)
+                  .get(conflict.id);
+                if (!hasOwnedForms && !hasOwnedTx) {
+                  db.prepare(`DELETE FROM users WHERE id = ?`).run(conflict.id);
+                }
+              }
             }
+          }
+
+          // If the exact same user ID already exists with a locked: placeholder password, upgrade it in place
+          const existingSameId = db
+            .prepare(`SELECT id, password_hash FROM users WHERE id = ?`)
+            .get(rowId) as { id: string; password_hash: string } | undefined;
+          if (
+            existingSameId &&
+            String(existingSameId.password_hash ?? '').startsWith('locked:') &&
+            incomingHash
+          ) {
+            const upd = db
+              .prepare(
+                `UPDATE users
+                 SET email = ?, password_hash = ?, full_name = COALESCE(?, full_name), is_active = COALESCE(?, is_active)
+                 WHERE id = ?`
+              )
+              .run(
+                String(rawRow.email ?? '').trim().toLowerCase(),
+                incomingHash,
+                rawRow.full_name ? String(rawRow.full_name) : null,
+                rawRow.is_active !== undefined && rawRow.is_active !== null ? Number(rawRow.is_active) : 1,
+                rowId
+              );
+            if (Number(upd.changes ?? 0) > 0) {
+              restoredRows += Number(upd.changes);
+              touchedTables.add(tableName);
+            }
+            continue;
           }
         }
 

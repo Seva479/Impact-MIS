@@ -164,9 +164,10 @@ apiRouter.get('/uploads/:filename', (req, res) => {
 
 apiRouter.post('/auth/login', (req, res) => {
   const email = String(req.body?.email ?? '').trim().toLowerCase();
-  const password = String(req.body?.password ?? '');
+  const rawPassword = String(req.body?.password ?? '');
+  const trimmedPassword = rawPassword.trim();
 
-  if (!email || !password) {
+  if (!email || !trimmedPassword) {
     res.status(400).json({ error: 'Email and password are required' });
     return;
   }
@@ -176,11 +177,26 @@ apiRouter.post('/auth/login', (req, res) => {
       `SELECT u.*, o.status AS org_status
        FROM users u
        LEFT JOIN organizations o ON o.id = u.organization_id
-       WHERE u.email = ?`
+       WHERE LOWER(TRIM(u.email)) = ?`
     )
     .get(email) as Record<string, unknown> | undefined;
 
-  if (!row || !row.is_active) {
+  if (!row) {
+    // Check global state (no per-email info leaked) to detect a fresh Render Free Tier restart before cloud restore
+    const ngoUserCount = Number(
+      (
+        db
+          .prepare(`SELECT COUNT(*) AS c FROM users WHERE role != 'SUPER_ADMIN'`)
+          .get() as { c?: number } | undefined
+      )?.c ?? 0
+    );
+    if (ngoUserCount === 0) {
+      res.status(503).json({
+        error:
+          'The server recently restarted and NGO accounts are awaiting automatic cloud restore. Please ask the Super Admin to sign in once with Google to restore all NGO accounts and data.',
+      });
+      return;
+    }
     res.status(401).json({ error: 'Invalid email or password' });
     return;
   }
@@ -192,15 +208,27 @@ apiRouter.post('/auth/login', (req, res) => {
     return;
   }
 
-  if (row.organization_id && row.org_status !== 'ACTIVE') {
+  const storedHash = String(row.password_hash ?? '');
+  const passwordMatches =
+    verifyPassword(rawPassword, storedHash) ||
+    (trimmedPassword !== rawPassword && verifyPassword(trimmedPassword, storedHash));
+
+  if (!passwordMatches) {
+    res.status(401).json({ error: 'Invalid email or password' });
+    return;
+  }
+
+  if (!row.is_active) {
     res.status(403).json({
-      error: 'Your NGO workspace is currently suspended or pending activation.',
+      error: 'Your account is currently deactivated. Please contact your NGO Administrator.',
     });
     return;
   }
 
-  if (!verifyPassword(password, String(row.password_hash))) {
-    res.status(401).json({ error: 'Invalid email or password' });
+  if (row.organization_id && row.org_status !== 'ACTIVE') {
+    res.status(403).json({
+      error: 'Your NGO workspace is currently suspended or pending activation.',
+    });
     return;
   }
 
@@ -628,58 +656,116 @@ apiRouter.post(
       return;
     }
 
-    const dupSlug = db.prepare(`SELECT id FROM organizations WHERE slug = ?`).get(slug);
+    const requestedId = String(b.id ?? '').trim();
+    const orgId =
+      requestedId && /^[a-zA-Z0-9_-]{3,128}$/.test(requestedId) ? requestedId : uid('org');
+    const cleanAdminPassword = adminPassword.trim();
+    if (cleanAdminPassword.length < 8) {
+      res.status(400).json({ error: 'Initial Admin Password must be at least 8 characters long' });
+      return;
+    }
+
+    const dupSlug = db
+      .prepare(`SELECT id FROM organizations WHERE slug = ? AND id != ?`)
+      .get(slug, orgId);
     if (dupSlug) {
       res.status(409).json({ error: 'An NGO with this workspace slug already exists' });
       return;
     }
-    const dupEmail = db.prepare(`SELECT id FROM users WHERE email = ?`).get(adminEmail);
-    if (dupEmail) {
+
+    const existingEmailUser = db
+      .prepare(`SELECT id, organization_id, password_hash FROM users WHERE LOWER(TRIM(email)) = ?`)
+      .get(adminEmail) as { id: string; organization_id: string | null; password_hash: string } | undefined;
+
+    // Allow upgrading a freshly synced locked placeholder for the same orgId (race-safe), otherwise block duplicates
+    const canUpgradePlaceholder =
+      Boolean(existingEmailUser) &&
+      existingEmailUser!.organization_id === orgId &&
+      String(existingEmailUser!.password_hash ?? '').startsWith('locked:');
+
+    if (existingEmailUser && !canUpgradePlaceholder) {
       res.status(409).json({ error: 'A user with this admin email already exists' });
       return;
     }
 
-    const requestedId = String(b.id ?? '').trim();
-    const orgId =
-      requestedId && /^[a-zA-Z0-9_-]{3,128}$/.test(requestedId) ? requestedId : uid('org');
-    const adminId = uid('usr');
+    const adminId = canUpgradePlaceholder ? existingEmailUser!.id : uid('usr');
     const now = new Date().toISOString();
-    const passwordHash = hashPassword(adminPassword);
+    const passwordHash = hashPassword(cleanAdminPassword);
 
     db.exec('BEGIN');
     try {
-      db.prepare(
-        `INSERT INTO organizations (id, name, slug, registration_number, email, phone, district, state, country, mission, status, subscription_tier, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`
-      ).run(
-        orgId,
-        name,
-        slug,
-        b.registrationNumber ? String(b.registrationNumber).trim() : null,
-        email,
-        b.phone ? String(b.phone).trim() : null,
-        b.district ? String(b.district).trim() : null,
-        b.state ? String(b.state).trim() : null,
-        String(b.country ?? 'India').trim() || 'India',
-        b.mission ? String(b.mission).trim() : null,
-        ['STARTER', 'STANDARD', 'ENTERPRISE'].includes(String(b.subscriptionTier))
-          ? String(b.subscriptionTier)
-          : 'STANDARD',
-        now
-      );
+      const existingOrg = db
+        .prepare(`SELECT id FROM organizations WHERE id = ?`)
+        .get(orgId) as { id: string } | undefined;
 
-      db.prepare(
-        `INSERT INTO users (id, organization_id, email, password_hash, full_name, phone, role, designation, is_reporting_officer, is_active, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'NGO_ADMIN', 'NGO Administrator', 1, 1, ?)`
-      ).run(
-        adminId,
-        orgId,
-        adminEmail,
-        passwordHash,
-        adminFullName,
-        b.adminPhone ? String(b.adminPhone).trim() : null,
-        now
-      );
+      if (existingOrg) {
+        db.prepare(
+          `UPDATE organizations
+           SET name = ?, slug = ?, registration_number = ?, email = ?, phone = ?,
+               district = ?, state = ?, country = ?, mission = ?, status = 'ACTIVE', subscription_tier = ?
+           WHERE id = ?`
+        ).run(
+          name,
+          slug,
+          b.registrationNumber ? String(b.registrationNumber).trim() : null,
+          email,
+          b.phone ? String(b.phone).trim() : null,
+          b.district ? String(b.district).trim() : null,
+          b.state ? String(b.state).trim() : null,
+          String(b.country ?? 'India').trim() || 'India',
+          b.mission ? String(b.mission).trim() : null,
+          ['STARTER', 'STANDARD', 'ENTERPRISE'].includes(String(b.subscriptionTier))
+            ? String(b.subscriptionTier)
+            : 'STANDARD',
+          orgId
+        );
+      } else {
+        db.prepare(
+          `INSERT INTO organizations (id, name, slug, registration_number, email, phone, district, state, country, mission, status, subscription_tier, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`
+        ).run(
+          orgId,
+          name,
+          slug,
+          b.registrationNumber ? String(b.registrationNumber).trim() : null,
+          email,
+          b.phone ? String(b.phone).trim() : null,
+          b.district ? String(b.district).trim() : null,
+          b.state ? String(b.state).trim() : null,
+          String(b.country ?? 'India').trim() || 'India',
+          b.mission ? String(b.mission).trim() : null,
+          ['STARTER', 'STANDARD', 'ENTERPRISE'].includes(String(b.subscriptionTier))
+            ? String(b.subscriptionTier)
+            : 'STANDARD',
+          now
+        );
+      }
+
+      if (canUpgradePlaceholder) {
+        db.prepare(
+          `UPDATE users
+           SET password_hash = ?, full_name = ?, phone = ?, is_active = 1
+           WHERE id = ?`
+        ).run(
+          passwordHash,
+          adminFullName,
+          b.adminPhone ? String(b.adminPhone).trim() : null,
+          adminId
+        );
+      } else {
+        db.prepare(
+          `INSERT INTO users (id, organization_id, email, password_hash, full_name, phone, role, designation, is_reporting_officer, is_active, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'NGO_ADMIN', 'NGO Administrator', 1, 1, ?)`
+        ).run(
+          adminId,
+          orgId,
+          adminEmail,
+          passwordHash,
+          adminFullName,
+          b.adminPhone ? String(b.adminPhone).trim() : null,
+          now
+        );
+      }
 
       db.prepare(
         `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
@@ -772,8 +858,8 @@ apiRouter.post(
             .prepare(`SELECT id FROM users WHERE LOWER(email) = ?`)
             .get(adminEmail);
           const effectiveEmail = emailTaken ? `admin+${id.slice(-6).toLowerCase()}@${adminEmail.split('@')[1]}` : adminEmail;
-          // Locked random password hash; Super Admin can impersonate immediately or set password via Reset Credentials
-          const lockedHash = hashPassword(crypto.randomBytes(32).toString('hex'));
+          // Marked with locked: prefix so cloud backup never overwrites real user passwords and Super Admin UI flags Reset Required
+          const lockedHash = `locked:${hashPassword(crypto.randomBytes(32).toString('hex'))}`;
           db.prepare(
             `INSERT INTO users (id, organization_id, email, password_hash, full_name, phone, role, designation, is_reporting_officer, is_active, created_at)
              VALUES (?, ?, ?, ?, ?, ?, 'NGO_ADMIN', 'NGO Administrator', 1, 1, ?)`
@@ -1022,7 +1108,7 @@ apiRouter.get(
     const rows = db
       .prepare(
         `SELECT u.id, u.email, u.full_name, u.role, u.designation, u.is_active,
-                u.is_reporting_officer,
+                u.is_reporting_officer, u.password_hash,
                 (SELECT COUNT(*) FROM user_assignments a WHERE a.user_id = u.id) AS assignment_count
          FROM users u
          WHERE u.organization_id = ?
@@ -1040,6 +1126,7 @@ apiRouter.get(
         designation: r.designation ? String(r.designation) : null,
         isActive: Boolean(r.is_active),
         isReportingOfficer: Boolean(r.is_reporting_officer),
+        isPasswordLocked: String(r.password_hash ?? '').startsWith('locked:'),
         assignmentCount: Number(r.assignment_count ?? 0),
       })),
     });
@@ -1053,10 +1140,10 @@ apiRouter.patch(
     const { id } = req.params;
     const userId = String(req.body?.userId ?? '').trim();
     const newEmail = req.body?.email ? String(req.body.email).trim().toLowerCase() : null;
-    const newPassword = req.body?.password ? String(req.body.password) : null;
+    const newPassword = req.body?.password ? String(req.body.password).trim() : null;
 
     if (!userId || (!newEmail && !newPassword)) {
-      res.status(400).json({ error: 'Specify target NGO Admin and new email or password' });
+      res.status(400).json({ error: 'Specify target user and new email or password' });
       return;
     }
     if (newPassword && newPassword.length < 8) {
@@ -1064,25 +1151,29 @@ apiRouter.patch(
       return;
     }
 
-    const admin = db
-      .prepare(`SELECT id, email FROM users WHERE id = ? AND organization_id = ? AND role = 'NGO_ADMIN'`)
-      .get(userId, id) as { id: string; email: string } | undefined;
-    if (!admin) {
-      res.status(404).json({ error: 'NGO Admin account not found for this organization' });
+    const targetUser = db
+      .prepare(`SELECT id, email, role FROM users WHERE id = ? AND organization_id = ?`)
+      .get(userId, id) as { id: string; email: string; role: string } | undefined;
+    if (!targetUser) {
+      res.status(404).json({ error: 'User account not found for this organization' });
       return;
     }
 
-    if (newEmail && newEmail !== admin.email.toLowerCase()) {
-      const dup = db.prepare(`SELECT id FROM users WHERE LOWER(email) = ? AND id != ?`).get(newEmail, userId);
+    let effectiveEmail = targetUser.email.trim().toLowerCase();
+    if (newEmail && newEmail !== effectiveEmail) {
+      const dup = db
+        .prepare(`SELECT id FROM users WHERE LOWER(TRIM(email)) = ? AND id != ?`)
+        .get(newEmail, userId);
       if (dup) {
         res.status(409).json({ error: 'That login email is already in use' });
         return;
       }
       db.prepare(`UPDATE users SET email = ? WHERE id = ?`).run(newEmail, userId);
+      effectiveEmail = newEmail;
     }
 
     if (newPassword) {
-      db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(
+      db.prepare(`UPDATE users SET password_hash = ?, is_active = 1 WHERE id = ?`).run(
         hashPassword(newPassword),
         userId
       );
@@ -1100,7 +1191,7 @@ apiRouter.patch(
       new Date().toISOString()
     );
 
-    res.json({ updated: true });
+    res.json({ updated: true, email: effectiveEmail });
   }
 );
 
@@ -1367,7 +1458,7 @@ apiRouter.post(
     const fullName = String(b.fullName ?? '').trim();
     const email = String(b.email ?? '').trim().toLowerCase();
     const role = String(b.role ?? 'FIELD_STAFF') as SystemRole;
-    const password = String(b.password ?? '');
+    const password = String(b.password ?? '').trim();
     const reportingToId = b.reportingToId ? String(b.reportingToId) : null;
 
     if (fullName.length < 2 || !email.includes('@') || password.length < 8) {
@@ -1379,7 +1470,7 @@ apiRouter.post(
       return;
     }
 
-    const dup = db.prepare(`SELECT id FROM users WHERE email = ?`).get(email);
+    const dup = db.prepare(`SELECT id FROM users WHERE LOWER(TRIM(email)) = ?`).get(email);
     if (dup) {
       res.status(409).json({ error: 'Email already registered' });
       return;
@@ -1439,6 +1530,29 @@ apiRouter.patch(
       return;
     }
 
+    const newEmail = b.email !== undefined ? String(b.email).trim().toLowerCase() : null;
+    if (newEmail !== null) {
+      if (!newEmail.includes('@')) {
+        res.status(400).json({ error: 'Please enter a valid login email' });
+        return;
+      }
+      if (newEmail !== String(existing.email).trim().toLowerCase()) {
+        const dup = db
+          .prepare(`SELECT id FROM users WHERE LOWER(TRIM(email)) = ? AND id != ?`)
+          .get(newEmail, id);
+        if (dup) {
+          res.status(409).json({ error: 'That login email is already registered' });
+          return;
+        }
+      }
+    }
+
+    const newPassword = b.newPassword !== undefined ? String(b.newPassword).trim() : null;
+    if (newPassword !== null && newPassword.length < 8) {
+      res.status(400).json({ error: 'New password must be at least 8 characters long' });
+      return;
+    }
+
     if (b.reportingToId !== undefined) {
       const targetMgr = b.reportingToId ? String(b.reportingToId) : null;
       if (targetMgr) {
@@ -1465,12 +1579,16 @@ apiRouter.patch(
 
     db.prepare(
       `UPDATE users SET
+        email = COALESCE(?, email),
+        password_hash = COALESCE(?, password_hash),
         is_reporting_officer = COALESCE(?, is_reporting_officer),
         reporting_to_id = CASE WHEN ? = 1 THEN ? ELSE reporting_to_id END,
         role = COALESCE(?, role),
         is_active = COALESCE(?, is_active)
        WHERE id = ? AND organization_id = ?`
     ).run(
+      newEmail,
+      newPassword ? hashPassword(newPassword) : null,
       b.isReportingOfficer !== undefined ? (b.isReportingOfficer ? 1 : 0) : null,
       b.reportingToId !== undefined ? 1 : 0,
       b.reportingToId ? String(b.reportingToId) : null,

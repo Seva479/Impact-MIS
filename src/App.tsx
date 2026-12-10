@@ -87,6 +87,7 @@ export default function App() {
     returnRoute: AppRoute;
   } | null>(null);
   const cloudRestoredRef = useRef<boolean>(false);
+  const cloudRestoreInProgressRef = useRef<boolean>(false);
   const cloudBackupInFlightRef = useRef<Promise<void> | null>(null);
   const cloudBackupTimerRef = useRef<number | null>(null);
   userRef.current = user;
@@ -125,6 +126,7 @@ export default function App() {
   }
 
   async function backupWorkspacesToCloud(explicitToken?: string | null): Promise<void> {
+    if (cloudRestoreInProgressRef.current) return;
     const token = explicitToken ?? getActiveSuperAdminToken();
     if (!token || !isFirebaseReadyAndSignedIn()) return;
 
@@ -173,10 +175,12 @@ export default function App() {
     if (!isFirebaseReadyAndSignedIn()) return 0;
 
     cloudRestoredRef.current = true;
+    cloudRestoreInProgressRef.current = true;
     try {
       const chunks = await loadWorkspaceBackupChunksFromFirestore();
       if (chunks.length === 0) {
         // No snapshot in Firestore yet — seed initial cloud backup from current workspace
+        cloudRestoreInProgressRef.current = false;
         void backupWorkspacesToCloud(token);
         return 0;
       }
@@ -204,6 +208,8 @@ export default function App() {
     } catch {
       cloudRestoredRef.current = false;
       return 0;
+    } finally {
+      cloudRestoreInProgressRef.current = false;
     }
   }
 
@@ -293,10 +299,12 @@ export default function App() {
     };
   }, []);
 
-  // Automatically back up full workspace to Firebase Firestore 2 seconds after any create/update/delete
+  // Automatically back up full workspace to Firebase Firestore 2 seconds after any create/update/delete,
+  // and immediately when impactmis:flush-cloud-backup is dispatched (e.g., after NGO creation or password reset).
   useEffect(() => {
     if (!user) return;
     const handleMutation = () => {
+      if (cloudRestoreInProgressRef.current) return;
       if (!getActiveSuperAdminToken() || !isFirebaseReadyAndSignedIn()) return;
       if (cloudBackupTimerRef.current !== null) {
         window.clearTimeout(cloudBackupTimerRef.current);
@@ -307,9 +315,21 @@ export default function App() {
       }, 2000);
     };
 
+    const handleImmediateFlush = () => {
+      if (cloudRestoreInProgressRef.current) return;
+      if (!getActiveSuperAdminToken() || !isFirebaseReadyAndSignedIn()) return;
+      if (cloudBackupTimerRef.current !== null) {
+        window.clearTimeout(cloudBackupTimerRef.current);
+        cloudBackupTimerRef.current = null;
+      }
+      void backupWorkspacesToCloud();
+    };
+
     window.addEventListener('impactmis:data-mutated', handleMutation);
+    window.addEventListener('impactmis:flush-cloud-backup', handleImmediateFlush);
     return () => {
       window.removeEventListener('impactmis:data-mutated', handleMutation);
+      window.removeEventListener('impactmis:flush-cloud-backup', handleImmediateFlush);
       if (cloudBackupTimerRef.current !== null) {
         window.clearTimeout(cloudBackupTimerRef.current);
         cloudBackupTimerRef.current = null;
@@ -432,15 +452,23 @@ export default function App() {
     };
   }, [user]);
 
-  function handleAuthenticated(nextUser: AuthUser) {
+  async function handleAuthenticated(nextUser: AuthUser) {
     setSessionNotice(null);
     setAdminBackup(null);
+    if (nextUser.role === 'SUPER_ADMIN') {
+      setRestoringSession(true);
+      cloudRestoredRef.current = false;
+      try {
+        await Promise.race([
+          restoreWorkspacesFromCloudIfNeeded(getAuthToken()),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 4500)),
+        ]);
+      } finally {
+        setRestoringSession(false);
+      }
+    }
     setUser(nextUser);
     setActiveRoute(defaultRouteFor(nextUser));
-    if (nextUser.role === 'SUPER_ADMIN') {
-      cloudRestoredRef.current = false;
-      void restoreWorkspacesFromCloudIfNeeded(getAuthToken());
-    }
   }
 
   function handleStartImpersonation(targetUser: AuthUser, targetToken: string) {

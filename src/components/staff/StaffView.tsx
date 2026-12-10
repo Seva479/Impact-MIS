@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
   Eye,
+  EyeOff,
   GitBranch,
+  KeyRound,
   Loader2,
   MapPin,
   Plus,
@@ -69,6 +71,12 @@ export const StaffView: React.FC<{
   const [loading, setLoading] = useState(true);
   const [impersonatingId, setImpersonatingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const [resetTarget, setResetTarget] = useState<StaffMember | null>(null);
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [showResetPw, setShowResetPw] = useState(false);
+  const [savingResetPw, setSavingResetPw] = useState(false);
 
   const [showCreateStaff, setShowCreateStaff] = useState(false);
   const [savingStaff, setSavingStaff] = useState(false);
@@ -162,11 +170,42 @@ export const StaffView: React.FC<{
         isReportingOfficer: false,
         reportingToId: '',
       });
+      window.dispatchEvent(new Event('impactmis:flush-cloud-backup'));
+      setNotice('Staff account created and backed up.');
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create staff account');
     } finally {
       setSavingStaff(false);
+    }
+  }
+
+  async function handleResetStaffPassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (!resetTarget) return;
+    const cleanPw = resetNewPassword.trim();
+    if (cleanPw.length < 8) {
+      setError('New password must be at least 8 characters long.');
+      return;
+    }
+    setSavingResetPw(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiFetch(`/api/staff/${resetTarget.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ newPassword: cleanPw, isActive: true }),
+      });
+      window.dispatchEvent(new Event('impactmis:flush-cloud-backup'));
+      setNotice(`Password updated for ${resetTarget.fullName} (${resetTarget.email}).`);
+      setResetTarget(null);
+      setResetNewPassword('');
+      setShowResetPw(false);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reset staff password');
+    } finally {
+      setSavingResetPw(false);
     }
   }
 
@@ -320,6 +359,66 @@ export const StaffView: React.FC<{
         </div>
       )}
 
+      {notice && (
+        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-sm font-medium text-emerald-800">
+          {notice}
+        </div>
+      )}
+
+      {resetTarget && (
+        <form
+          onSubmit={handleResetStaffPassword}
+          className="rounded-2xl border border-emerald-200 bg-emerald-50/60 p-4 flex flex-wrap items-end justify-between gap-3"
+        >
+          <div className="space-y-1 flex-1 min-w-[220px]">
+            <label htmlFor="staff-reset-pw" className="block text-xs font-bold text-emerald-950">
+              Reset Password for {resetTarget.fullName} ({resetTarget.email})
+            </label>
+            <div className="relative max-w-md">
+              <input
+                id="staff-reset-pw"
+                type={showResetPw ? 'text' : 'password'}
+                required
+                minLength={8}
+                placeholder="Enter new password (min 8 characters)"
+                value={resetNewPassword}
+                onChange={(e) => setResetNewPassword(e.target.value)}
+                className="w-full rounded-xl border border-emerald-200 bg-white py-2 pl-3 pr-10 text-sm"
+              />
+              <button
+                type="button"
+                aria-label={showResetPw ? 'Hide password' : 'Show password'}
+                onClick={() => setShowResetPw((prev) => !prev)}
+                className="absolute right-3 top-2.5 text-emerald-700/70 hover:text-emerald-950"
+              >
+                {showResetPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setResetTarget(null);
+                setResetNewPassword('');
+                setShowResetPw(false);
+              }}
+              className="rounded-xl border border-emerald-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={savingResetPw || resetNewPassword.trim().length < 8}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50"
+            >
+              {savingResetPw && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              Save New Password
+            </button>
+          </div>
+        </form>
+      )}
+
       <div className="flex flex-wrap gap-2 border-b border-emerald-200/70 pb-2.5">
         {[
           { id: 'directory' as const, label: `Staff Directory (${staff.length})` },
@@ -423,25 +522,41 @@ export const StaffView: React.FC<{
                     </button>
                   </td>
                   <td className="px-4 py-3 text-right">
-                    {m.isActive && m.id !== currentUserId && onImpersonateStaff ? (
+                    <div className="inline-flex items-center justify-end gap-1.5">
                       <button
                         type="button"
-                        disabled={impersonatingId === m.id}
-                        onClick={() => void handleImpersonate(m)}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-700 hover:text-white transition-colors whitespace-nowrap"
+                        onClick={() => {
+                          setResetTarget(m);
+                          setResetNewPassword('');
+                          setShowResetPw(false);
+                          setNotice(null);
+                          setError(null);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 whitespace-nowrap"
                       >
-                        {impersonatingId === m.id ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Eye className="h-3.5 w-3.5" />
-                        )}
-                        View as Staff
+                        <KeyRound className="h-3.5 w-3.5" />
+                        Reset Password
                       </button>
-                    ) : (
-                      <span className="text-xs text-slate-400">
-                        {m.id === currentUserId ? 'Current' : '—'}
-                      </span>
-                    )}
+                      {m.isActive && m.id !== currentUserId && onImpersonateStaff ? (
+                        <button
+                          type="button"
+                          disabled={impersonatingId === m.id}
+                          onClick={() => void handleImpersonate(m)}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-700 hover:text-white transition-colors whitespace-nowrap"
+                        >
+                          {impersonatingId === m.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                          View as Staff
+                        </button>
+                      ) : (
+                        <span className="text-xs text-slate-400 px-1">
+                          {m.id === currentUserId ? 'Current' : '—'}
+                        </span>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}

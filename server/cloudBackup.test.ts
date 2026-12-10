@@ -129,3 +129,44 @@ test('exportWorkspaceChunks and restoreWorkspaceChunks survive complete database
   const second = restoreWorkspaceChunks(freshDb, exported.chunks);
   assert.equal(second.restoredRows, 0);
 });
+
+test('locked: placeholder users are never exported and real credentials overwrite same-ID or different-ID locked placeholders', () => {
+  const now = new Date().toISOString();
+  const realHash = hashPassword('MyRealPass@2026');
+
+  const sourceDb = new DatabaseSync(':memory:');
+  createTestSchema(sourceDb);
+  sourceDb
+    .prepare(`INSERT INTO organizations (id, name, slug, email, created_at) VALUES ('org_2', 'Test NGO', 'test-ngo', 'info@test.org', ?)`)
+    .run(now);
+  sourceDb
+    .prepare(`INSERT INTO users (id, organization_id, email, password_hash, full_name, role, is_reporting_officer, created_at) VALUES ('usr_real', 'org_2', 'real@test.org', ?, 'Real Admin', 'NGO_ADMIN', 1, ?)`)
+    .run(realHash, now);
+  sourceDb
+    .prepare(`INSERT INTO users (id, organization_id, email, password_hash, full_name, role, is_reporting_officer, created_at) VALUES ('usr_locked', 'org_2', 'locked@test.org', 'locked:abc:def', 'Locked Placeholder', 'NGO_ADMIN', 1, ?)`)
+    .run(now);
+
+  const exported = exportWorkspaceChunks(sourceDb);
+  const userChunks = exported.chunks.filter((c) => c.tableName === 'users');
+  assert.equal(userChunks.length, 1);
+  assert.equal(userChunks[0].rows.length, 1, 'locked: placeholder must not be exported');
+  assert.equal(userChunks[0].rows[0].id, 'usr_real');
+
+  // Target DB has SAME id with a locked: placeholder password
+  const targetDb = new DatabaseSync(':memory:');
+  createTestSchema(targetDb);
+  targetDb
+    .prepare(`INSERT INTO organizations (id, name, slug, email, created_at) VALUES ('org_2', 'Test NGO', 'test-ngo', 'info@test.org', ?)`)
+    .run(now);
+  targetDb
+    .prepare(`INSERT INTO users (id, organization_id, email, password_hash, full_name, role, is_reporting_officer, created_at) VALUES ('usr_real', 'org_2', 'real@test.org', 'locked:xyz:123', 'Placeholder', 'NGO_ADMIN', 1, ?)`)
+    .run(now);
+
+  const res = restoreWorkspaceChunks(targetDb, exported.chunks);
+  assert.equal(res.restoredRows, 1);
+  const upgraded = targetDb
+    .prepare(`SELECT password_hash FROM users WHERE id = 'usr_real'`)
+    .get() as { password_hash: string };
+  assert.equal(upgraded.password_hash, realHash);
+});
+

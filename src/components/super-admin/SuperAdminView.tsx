@@ -11,6 +11,7 @@ import {
   Loader2,
   X,
   Eye,
+  EyeOff,
   KeyRound,
   Trash2,
   AlertTriangle,
@@ -39,6 +40,7 @@ interface TenantStaffItem {
   designation: string | null;
   isActive: boolean;
   isReportingOfficer: boolean;
+  isPasswordLocked?: boolean;
   assignmentCount: number;
 }
 
@@ -103,6 +105,8 @@ export const SuperAdminView: React.FC<{
   const [resetAdminId, setResetAdminId] = useState<string | null>(null);
   const [resetEmail, setResetEmail] = useState('');
   const [resetPassword, setResetPassword] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
+  const [showCreatePassword, setShowCreatePassword] = useState(false);
   const [savingCreds, setSavingCreds] = useState(false);
   const [credNotice, setCredNotice] = useState<string | null>(null);
 
@@ -279,24 +283,32 @@ export const SuperAdminView: React.FC<{
     setCredNotice(null);
     setError(null);
     try {
+      const targetMember = tenantStaff.find((m) => m.id === resetAdminId);
+      const cleanEmail = resetEmail.trim().toLowerCase();
+      const cleanPassword = resetPassword.trim();
       await apiFetch(`/api/tenants/${selectedOrg.id}/admin-credentials`, {
         method: 'PATCH',
         body: JSON.stringify({
           userId: resetAdminId,
-          email: resetEmail.trim() || undefined,
-          password: resetPassword || undefined,
+          email: cleanEmail || undefined,
+          password: cleanPassword || undefined,
         }),
       });
-      if (resetEmail.trim() && firebaseUid) {
-        await updateNgoInFirestore(selectedOrg.id, { adminEmail: resetEmail.trim() }).catch(() => {});
+      if (cleanEmail && firebaseUid && targetMember?.role === 'NGO_ADMIN') {
+        await updateNgoInFirestore(selectedOrg.id, { adminEmail: cleanEmail }).catch(() => {});
       }
-      setCredNotice('NGO Admin credentials updated successfully.');
+      // Immediately flush updated credentials to Firebase Cloud Backup so they survive server restarts
+      window.dispatchEvent(new Event('impactmis:flush-cloud-backup'));
+      setCredNotice(
+        `Login credentials updated and backed up to cloud${cleanEmail ? ` (${cleanEmail})` : ''}.`
+      );
       setResetAdminId(null);
       setResetEmail('');
       setResetPassword('');
+      setShowResetPassword(false);
       await openTenantStaff(selectedOrg);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update NGO Admin credentials');
+      setError(err instanceof Error ? err.message : 'Failed to update login credentials');
     } finally {
       setSavingCreds(false);
     }
@@ -318,6 +330,7 @@ export const SuperAdminView: React.FC<{
     const trimmedPhone = form.phone.trim();
     const trimmedAdminName = form.adminFullName.trim();
     const trimmedAdminEmail = form.adminEmail.trim().toLowerCase();
+    const trimmedAdminPassword = form.adminPassword.trim();
 
     if (trimmedName.length < 2) {
       setFormError('Please enter a valid NGO Legal Name (at least 2 characters).');
@@ -339,7 +352,7 @@ export const SuperAdminView: React.FC<{
       setFormError('Please enter a valid Primary NGO Admin Name and Email.');
       return;
     }
-    if (form.adminPassword.length < 8) {
+    if (trimmedAdminPassword.length < 8) {
       setFormError('Initial Admin Password must be at least 8 characters long.');
       return;
     }
@@ -351,7 +364,26 @@ export const SuperAdminView: React.FC<{
         'org'
       );
 
-      // 1. Write to Firebase Firestore first (persistent single source of truth)
+      // Prevent background Firestore onSnapshot sync from racing with real password provisioning
+      attemptedSyncIdsRef.current.add(sharedId);
+
+      // 1. Provision NGO workspace & real admin password in backend API FIRST (never silently drop password!)
+      await apiFetch('/api/tenants', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...form,
+          id: sharedId,
+          name: trimmedName,
+          slug: cleanedSlug,
+          email: trimmedEmail,
+          phone: trimmedPhone,
+          adminFullName: trimmedAdminName,
+          adminEmail: trimmedAdminEmail,
+          adminPassword: trimmedAdminPassword,
+        }),
+      });
+
+      // 2. Write NGO metadata to Firebase Firestore
       if (firebaseUid) {
         await createNgoInFirestore({
           id: sharedId,
@@ -366,35 +398,20 @@ export const SuperAdminView: React.FC<{
           subscriptionTier: form.subscriptionTier,
           adminFullName: trimmedAdminName,
           adminEmail: trimmedAdminEmail,
+        }).catch((fsErr) => {
+          console.warn('Firestore NGO metadata sync note:', fsErr);
         });
       }
 
-      // 2. Provision NGO workspace & admin credentials in backend API
-      try {
-        await apiFetch('/api/tenants', {
-          method: 'POST',
-          body: JSON.stringify({
-            ...form,
-            id: sharedId,
-            name: trimmedName,
-            slug: cleanedSlug,
-            email: trimmedEmail,
-            phone: trimmedPhone,
-            adminFullName: trimmedAdminName,
-            adminEmail: trimmedAdminEmail,
-          }),
-        });
-      } catch (apiErr) {
-        // If backend failed and Firestore succeeded, surface backend warning cleanly while keeping Firestore record
-        if (!firebaseUid) {
-          throw apiErr;
-        }
-        console.warn('Backend tenant provisioning note:', apiErr);
-      }
+      // 3. Immediately back up the newly created NGO & Admin password hash to Firebase Cloud Backup
+      window.dispatchEvent(new Event('impactmis:flush-cloud-backup'));
 
       setShowCreate(false);
+      setShowCreatePassword(false);
       setForm(EMPTY_CREATE_FORM);
-      setSuccessMsg(`NGO "${trimmedName}" onboarded and saved to Firebase Firestore.`);
+      setSuccessMsg(
+        `NGO "${trimmedName}" onboarded. Login (${trimmedAdminEmail}) is ready and backed up to cloud.`
+      );
       await loadBackendTenants();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Could not create NGO');
@@ -836,26 +853,39 @@ export const SuperAdminView: React.FC<{
                     onChange={(e) => setResetEmail(e.target.value)}
                     className="rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs"
                   />
-                  <input
-                    type="password"
-                    minLength={8}
-                    placeholder="New Password (min 8 chars)"
-                    value={resetPassword}
-                    onChange={(e) => setResetPassword(e.target.value)}
-                    className="rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showResetPassword ? 'text' : 'password'}
+                      minLength={8}
+                      placeholder="New Password (min 8 chars)"
+                      value={resetPassword}
+                      onChange={(e) => setResetPassword(e.target.value)}
+                      className="w-full rounded-xl border border-emerald-200 bg-white py-2 pl-3 pr-9 text-xs"
+                    />
+                    <button
+                      type="button"
+                      aria-label={showResetPassword ? 'Hide password' : 'Show password'}
+                      onClick={() => setShowResetPassword((prev) => !prev)}
+                      className="absolute right-2.5 top-2 text-emerald-700/70 hover:text-emerald-950"
+                    >
+                      {showResetPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
                 </div>
                 <div className="flex justify-end gap-2">
                   <button
                     type="button"
-                    onClick={() => setResetAdminId(null)}
+                    onClick={() => {
+                      setResetAdminId(null);
+                      setShowResetPassword(false);
+                    }}
                     className="rounded-lg border border-emerald-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700"
                   >
                     {t('common.cancel')}
                   </button>
                   <button
                     type="submit"
-                    disabled={savingCreds || (!resetEmail.trim() && !resetPassword)}
+                    disabled={savingCreds || (!resetEmail.trim() && !resetPassword.trim())}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
                   >
                     {savingCreds && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
@@ -879,7 +909,14 @@ export const SuperAdminView: React.FC<{
                     className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 hover:bg-emerald-50/40"
                   >
                     <div className="min-w-0">
-                      <div className="text-sm font-bold text-emerald-950">{member.fullName}</div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-bold text-emerald-950">{member.fullName}</span>
+                        {member.isPasswordLocked && (
+                          <span className="rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                            Password Reset Needed
+                          </span>
+                        )}
+                      </div>
                       <div className="text-xs text-slate-500">
                         {member.email} ·{' '}
                         <span className="font-semibold text-emerald-800">
@@ -889,20 +926,19 @@ export const SuperAdminView: React.FC<{
                       </div>
                     </div>
                     <div className="flex items-center gap-2">
-                      {member.role === 'NGO_ADMIN' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setResetAdminId(member.id);
-                            setResetEmail(member.email);
-                            setResetPassword('');
-                          }}
-                          className="inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50"
-                        >
-                          <KeyRound className="h-3.5 w-3.5" />
-                          Reset Login
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResetAdminId(member.id);
+                          setResetEmail(member.email);
+                          setResetPassword('');
+                          setShowResetPassword(false);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50"
+                      >
+                        <KeyRound className="h-3.5 w-3.5" />
+                        Reset Login
+                      </button>
                       {member.isActive && onImpersonateStaff && (
                         <button
                           type="button"
@@ -1121,15 +1157,25 @@ export const SuperAdminView: React.FC<{
                     <label htmlFor="adm-pass" className="text-xs font-medium text-slate-700">
                       Assigned Initial Password (min 8 characters) *
                     </label>
-                    <input
-                      id="adm-pass"
-                      type="password"
-                      required
-                      minLength={8}
-                      value={form.adminPassword}
-                      onChange={(e) => setForm({ ...form, adminPassword: e.target.value })}
-                      className="w-full rounded-xl border border-emerald-200 px-3 py-2 text-sm"
-                    />
+                    <div className="relative">
+                      <input
+                        id="adm-pass"
+                        type={showCreatePassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        value={form.adminPassword}
+                        onChange={(e) => setForm({ ...form, adminPassword: e.target.value })}
+                        className="w-full rounded-xl border border-emerald-200 py-2 pl-3 pr-10 text-sm"
+                      />
+                      <button
+                        type="button"
+                        aria-label={showCreatePassword ? 'Hide password' : 'Show password'}
+                        onClick={() => setShowCreatePassword((prev) => !prev)}
+                        className="absolute right-3 top-2.5 text-emerald-700/70 hover:text-emerald-950"
+                      >
+                        {showCreatePassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
