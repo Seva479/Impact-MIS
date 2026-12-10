@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -631,3 +632,131 @@ export async function loadUserLanguagePreference(): Promise<string | null> {
     return null;
   }
 }
+
+// --- FULL WORKSPACE CLOUD BACKUP & AUTO-RESTORE (ADMIN ONLY) ---
+
+export interface FirestoreWorkspaceBackupChunk {
+  id: string;
+  ngoId: string;
+  tableName: string;
+  chunkIndex: number;
+  rowCount: number;
+  rows: Record<string, string | number | boolean | null>[];
+  ownerId?: string;
+}
+
+export async function loadWorkspaceBackupChunksFromFirestore(): Promise<FirestoreWorkspaceBackupChunk[]> {
+  if (!isFirebaseReadyAndSignedIn()) return [];
+  const uid = auth.currentUser!.uid;
+  const path = 'workspace_records';
+  try {
+    const q = query(collection(db, path), where('ownerId', '==', uid), limit(500));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data() as FirestoreWorkspaceBackupChunk;
+      return {
+        id: d.id,
+        ngoId: data.ngoId,
+        tableName: data.tableName,
+        chunkIndex: Number(data.chunkIndex ?? 0),
+        rowCount: Number(data.rowCount ?? (Array.isArray(data.rows) ? data.rows.length : 0)),
+        rows: Array.isArray(data.rows) ? data.rows : [],
+        ownerId: data.ownerId,
+      };
+    });
+  } catch (error) {
+    try {
+      handleFirestoreError(error, OperationType.LIST, path);
+    } catch {
+      // non-admin or transient error — return empty safely
+    }
+    return [];
+  }
+}
+
+export async function saveWorkspaceBackupChunksToFirestore(
+  chunks: FirestoreWorkspaceBackupChunk[]
+): Promise<number> {
+  if (!isFirebaseReadyAndSignedIn()) return 0;
+  const uid = auth.currentUser!.uid;
+  const path = 'workspace_records';
+
+  try {
+    // Load existing backup doc IDs so we update immutable-key docs in place and prune obsolete chunks
+    const existingSnap = await getDocs(
+      query(collection(db, path), where('ownerId', '==', uid), limit(500))
+    );
+    const existingIds = new Set<string>(existingSnap.docs.map((d) => d.id));
+    const nextIds = new Set<string>();
+
+    const sanitizedChunks = chunks.slice(0, 500).map((chunk) => {
+      const safeId = sanitizeId(chunk.id, 'ws');
+      const safeNgoId = sanitizeId(chunk.ngoId || 'global', 'org');
+      const safeRows = (Array.isArray(chunk.rows) ? chunk.rows : []).slice(0, 200);
+      const safeChunkIndex = Math.max(0, Math.min(50, Math.trunc(Number(chunk.chunkIndex) || 0)));
+      nextIds.add(safeId);
+      return {
+        id: safeId,
+        ngoId: safeNgoId,
+        tableName: String(chunk.tableName),
+        chunkIndex: safeChunkIndex,
+        rowCount: safeRows.length,
+        rows: safeRows,
+      };
+    });
+
+    // Commit in small batches (8 docs per commit) so payload stays well under Firestore's 10MB request limit
+    const BATCH_LIMIT = 8;
+    let savedCount = 0;
+
+    for (let i = 0; i < sanitizedChunks.length; i += BATCH_LIMIT) {
+      const slice = sanitizedChunks.slice(i, i + BATCH_LIMIT);
+      const batch = writeBatch(db);
+      for (const item of slice) {
+        const ref = doc(db, path, item.id);
+        if (existingIds.has(item.id)) {
+          batch.update(ref, {
+            rowCount: item.rowCount,
+            rows: item.rows,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(ref, {
+            id: item.id,
+            ngoId: item.ngoId,
+            tableName: item.tableName,
+            chunkIndex: item.chunkIndex,
+            rowCount: item.rowCount,
+            rows: item.rows,
+            ownerId: uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      await batch.commit();
+      savedCount += slice.length;
+    }
+
+    // Prune obsolete chunks (e.g., deleted NGO or shrunk table chunk count)
+    const obsoleteIds = Array.from(existingIds).filter((id) => !nextIds.has(id));
+    for (let i = 0; i < obsoleteIds.length; i += 100) {
+      const delSlice = obsoleteIds.slice(i, i + 100);
+      const delBatch = writeBatch(db);
+      for (const id of delSlice) {
+        delBatch.delete(doc(db, path, id));
+      }
+      await delBatch.commit();
+    }
+
+    return savedCount;
+  } catch (error) {
+    try {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    } catch {
+      // logged by handleFirestoreError
+    }
+    return 0;
+  }
+}
+

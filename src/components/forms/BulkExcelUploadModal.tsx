@@ -391,29 +391,38 @@ export const BulkExcelUploadModal: React.FC<{
         activeProjectName =
           projects.find((p) => p.id === activeProjectId)?.name || 'General Program';
 
-        // Try creating in backend API first so form shows in FormsView & Reports
+        // Always create in backend API first so form & submissions persist across Logout & Email/Password logins
+        // (Backend auto-creates a "General Program" project if the NGO has 0 projects yet)
         let createdId = sanitizeId(`frm_${Date.now().toString(36)}`, 'frm');
-        if (projects.some((p) => p.id === activeProjectId)) {
-          try {
-            const apiRes = await apiFetch<{ id: string }>('/api/forms', {
-              method: 'POST',
-              body: JSON.stringify({
-                title,
-                description: `Auto-created via Bulk Excel Upload (${parsed.fileName})`,
-                projectId: activeProjectId,
-                sourceType: 'EXCEL_IMPORT',
-                isPublished: true,
-                fields: targetFields,
-                widgets: [],
-              }),
-            });
-            if (apiRes.id) createdId = apiRes.id;
-          } catch {
-            // continue with Firestore creation
+        let backendFormCreated = false;
+        try {
+          const apiRes = await apiFetch<{
+            id: string;
+            projectId?: string;
+            projectName?: string;
+          }>('/api/forms', {
+            method: 'POST',
+            body: JSON.stringify({
+              title,
+              description: `Auto-created via Bulk Excel Upload (${parsed.fileName})`,
+              projectId: activeProjectId,
+              sourceType: 'EXCEL_IMPORT',
+              isPublished: true,
+              fields: targetFields,
+              widgets: [],
+            }),
+          });
+          if (apiRes.id) {
+            createdId = apiRes.id;
+            backendFormCreated = true;
           }
+          if (apiRes.projectId) activeProjectId = apiRes.projectId;
+          if (apiRes.projectName) activeProjectName = apiRes.projectName;
+        } catch (err) {
+          console.warn('Backend custom form creation fallback:', err);
         }
         activeFormId = createdId;
-        await saveCustomFormInFirestore({
+        const savedFsForm = await saveCustomFormInFirestore({
           id: activeFormId,
           ngoId: user?.organizationId ?? 'org_workspace',
           ngoName: user?.organizationName ?? 'NGO Workspace',
@@ -427,7 +436,10 @@ export const BulkExcelUploadModal: React.FC<{
             fieldType: f.fieldType,
             isRequired: f.isRequired,
           })),
-        }).catch(() => {});
+        }).catch(() => null);
+        if (!backendFormCreated && !savedFsForm) {
+          throw new Error('Could not save the new Custom Form to the server. Please check your login and retry.');
+        }
       }
 
       if (!activeFormId) {
@@ -500,31 +512,60 @@ export const BulkExcelUploadModal: React.FC<{
         });
       }
 
-      // 1. Batch write to Firestore in chunks of 500
-      await batchWriteCustomFormSubmissions(rowsToWrite).catch((err) => {
+      // 1. Batch write to Firestore in chunks of 500 (when signed in via Google/Firebase Auth)
+      const firestoreWritten = await batchWriteCustomFormSubmissions(rowsToWrite).catch((err) => {
         console.warn('Firestore batch write note:', err);
+        return 0;
       });
 
-      // 2. Also sync to backend MIS API so email/password NGO users & SQLite reports stay in sync
+      // 2. Always sync to backend MIS API so email/password NGO users, Logout -> Re-login, & SQLite reports persist reliably
+      let backendSynced = 0;
+      let backendLastError: string | null = null;
       if (rowsToWrite.length > 0) {
         const CHUNK = 100;
         for (let i = 0; i < rowsToWrite.length; i += CHUNK) {
           const slice = rowsToWrite.slice(i, i + CHUNK);
-          await apiFetch('/api/submissions/sync', {
-            method: 'POST',
-            body: JSON.stringify({
-              submissions: slice.map((r, idx) => ({
-                clientSubmissionId:
-                  r.id || `xls_${Date.now().toString(36)}_${i + idx}_${Math.random().toString(36).slice(2, 6)}`,
-                formId: r.formId,
-                projectId: r.projectId,
-                villageId: null,
-                dataJson: r.fields,
-                collectedAt: r.submittedAt,
-              })),
-            }),
-          }).catch(() => {});
+          try {
+            const syncRes = await apiFetch<{
+              syncedIds?: string[];
+              skippedIds?: string[];
+              syncedCount?: number;
+              skippedCount?: number;
+              errors?: { clientSubmissionId: string; message: string }[];
+            }>('/api/submissions/sync', {
+              method: 'POST',
+              body: JSON.stringify({
+                submissions: slice.map((r, idx) => ({
+                  clientSubmissionId:
+                    r.id || `xls_${Date.now().toString(36)}_${i + idx}_${Math.random().toString(36).slice(2, 6)}`,
+                  formId: r.formId,
+                  projectId: r.projectId,
+                  villageId: null,
+                  dataJson: r.fields,
+                  collectedAt: r.submittedAt,
+                })),
+              }),
+            });
+            const syncedLen = Array.isArray(syncRes?.syncedIds)
+              ? syncRes.syncedIds.length
+              : Number(syncRes?.syncedCount ?? 0);
+            const skippedLen = Array.isArray(syncRes?.skippedIds)
+              ? syncRes.skippedIds.length
+              : Number(syncRes?.skippedCount ?? 0);
+            backendSynced += syncedLen + skippedLen;
+            if (Array.isArray(syncRes?.errors) && syncRes.errors.length > 0 && !backendLastError) {
+              backendLastError = syncRes.errors[0].message;
+            }
+          } catch (err) {
+            backendLastError = err instanceof Error ? err.message : 'Backend sync failed';
+          }
         }
+      }
+
+      if (rowsToWrite.length > 0 && backendSynced === 0 && firestoreWritten === 0) {
+        throw new Error(
+          backendLastError || 'Unable to save imported rows to the server. Please refresh and try again.'
+        );
       }
 
       window.dispatchEvent(new Event('impactmis:submissions-updated'));

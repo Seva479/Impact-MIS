@@ -152,6 +152,44 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "createdAt"]
+    },
+    "WorkspaceRecord": {
+      "title": "WorkspaceRecord",
+      "description": "Admin-only cloud backup chunk storing persisted NGO workspace table rows for disaster recovery across ephemeral host restarts.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ngoId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tableName": {
+          "type": "string",
+          "enum": [
+            "organizations",
+            "users",
+            "districts",
+            "talukas",
+            "villages",
+            "projects",
+            "activities",
+            "targets",
+            "user_assignments",
+            "grants",
+            "financial_transactions",
+            "daily_activity_entries",
+            "form_templates",
+            "form_fields",
+            "dashboard_widgets",
+            "form_submissions",
+            "scheduled_reports"
+          ]
+        },
+        "chunkIndex": { "type": "integer", "minimum": 0, "maximum": 50 },
+        "rowCount": { "type": "integer", "minimum": 0, "maximum": 200 },
+        "rows": { "type": "array", "description": "Bounded list of up to 200 structured record maps for this table chunk." },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ngoId", "tableName", "chunkIndex", "rowCount", "rows", "ownerId", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -186,6 +224,10 @@
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/AdminRecord" },
       "description": "Trusted administrator lookup collection."
+    },
+    "/workspace_records/{recordId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Admin-only cloud backup chunks of full NGO workspace records."
     }
   }
 }

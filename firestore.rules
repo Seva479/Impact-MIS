@@ -230,6 +230,39 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidWorkspaceRecord(data) {
+      return data.keys().hasAll([
+          'id', 'ngoId', 'tableName', 'chunkIndex', 'rowCount', 'rows',
+          'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ngoId', 'tableName', 'chunkIndex', 'rowCount', 'rows',
+          'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ngoId)
+        && data.tableName in [
+          'organizations', 'users', 'districts', 'talukas', 'villages',
+          'projects', 'activities', 'targets', 'user_assignments',
+          'grants', 'financial_transactions', 'daily_activity_entries',
+          'form_templates', 'form_fields', 'dashboard_widgets',
+          'form_submissions', 'scheduled_reports'
+        ]
+        && data.chunkIndex is int
+        && data.chunkIndex >= 0
+        && data.chunkIndex <= 50
+        && data.rowCount is int
+        && data.rowCount >= 0
+        && data.rowCount <= 200
+        && data.rows is list
+        && data.rows.size() <= 200
+        && data.rows.size() == data.rowCount
+        && (data.rows.size() == 0 || data.rows[0] is map)
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // ===============================================================
     // Collections
     // ===============================================================
@@ -407,6 +440,30 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /workspace_records/{recordId} {
+      allow get: if isValidId(recordId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(recordId)
+        && isAdmin()
+        && isValidWorkspaceRecord(incoming())
+        && incoming().id == recordId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(recordId)
+        && isAdmin()
+        && isValidWorkspaceRecord(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['rowCount', 'rows', 'updatedAt'])
+        && incoming().id == existing().id
+        && incoming().ngoId == existing().ngoId
+        && incoming().tableName == existing().tableName
+        && incoming().chunkIndex == existing().chunkIndex
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(recordId) && isAdmin();
     }
 
     // Default deny all other paths

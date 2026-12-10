@@ -26,6 +26,7 @@ import {
   uid,
 } from './db.ts';
 import { registerDynamicModuleRoutes } from './dynamicRoutes.ts';
+import { exportWorkspaceChunks, restoreWorkspaceChunks } from './cloudBackup.ts';
 import {
   buildExcelTemplate,
   computeTargetAttainment,
@@ -788,6 +789,53 @@ apiRouter.post(
     }
 
     res.json({ ok: true, synced });
+  }
+);
+
+apiRouter.get(
+  '/cloud-backup/export',
+  requireRole(['SUPER_ADMIN']),
+  (_req: AuthedRequest, res) => {
+    try {
+      const { chunks, totalRows } = exportWorkspaceChunks(db);
+      res.json({
+        ok: true,
+        exportedAt: new Date().toISOString(),
+        chunkCount: chunks.length,
+        totalRows,
+        chunks,
+      });
+    } catch (err) {
+      console.error('Cloud backup export failed:', err);
+      res.status(500).json({ error: 'Failed to export workspace backup' });
+    }
+  }
+);
+
+apiRouter.post(
+  '/cloud-backup/restore',
+  requireRole(['SUPER_ADMIN']),
+  (req: AuthedRequest, res) => {
+    const rawChunks = req.body?.chunks;
+    if (!Array.isArray(rawChunks)) {
+      res.status(400).json({ error: 'Expected chunks array for cloud restore' });
+      return;
+    }
+    if (rawChunks.length > 500) {
+      res.status(400).json({ error: 'Too many backup chunks in single restore request (max 500)' });
+      return;
+    }
+    try {
+      const result = restoreWorkspaceChunks(db, rawChunks);
+      res.json({
+        ok: true,
+        restoredRows: result.restoredRows,
+        tablesRestored: result.tablesRestored,
+      });
+    } catch (err) {
+      console.error('Cloud backup restore failed:', err);
+      res.status(500).json({ error: 'Failed to restore workspace backup' });
+    }
   }
 );
 
@@ -2805,19 +2853,51 @@ apiRouter.post(
     const orgId = req.authUser!.organizationId!;
     const b = req.body ?? {};
     const title = String(b.title ?? '').trim();
-    const projectId = String(b.projectId ?? '');
+    let projectId = String(b.projectId ?? '').trim();
     const fields = Array.isArray(b.fields) ? b.fields : [];
     const widgets = Array.isArray(b.widgets) ? b.widgets : [];
 
-    if (title.length < 2 || !projectId || fields.length === 0) {
-      res.status(400).json({ error: 'Form title, project, and at least one field are required' });
+    if (title.length < 2 || fields.length === 0) {
+      res.status(400).json({ error: 'Form title and at least one field are required' });
       return;
     }
 
-    if (!db.prepare(`SELECT id FROM projects WHERE id = ? AND organization_id = ?`).get(projectId, orgId)) {
+    let resolvedProject =
+      projectId && projectId !== 'general'
+        ? (db
+            .prepare(`SELECT id, name FROM projects WHERE id = ? AND organization_id = ?`)
+            .get(projectId, orgId) as { id: string; name: string } | undefined)
+        : undefined;
+
+    if (!resolvedProject && (!projectId || projectId === 'general')) {
+      const firstExisting = db
+        .prepare(`SELECT id, name FROM projects WHERE organization_id = ? ORDER BY created_at ASC LIMIT 1`)
+        .get(orgId) as { id: string; name: string } | undefined;
+      if (firstExisting) {
+        resolvedProject = firstExisting;
+      } else {
+        const defaultProjectId = uid('prj');
+        const today = new Date().toISOString().slice(0, 10);
+        const createdAtNow = new Date().toISOString();
+        const codeExists = db
+          .prepare(`SELECT id FROM projects WHERE organization_id = ? AND code = 'GEN-001'`)
+          .get(orgId);
+        const defaultCode = codeExists
+          ? `GEN-${Date.now().toString(36).slice(-4).toUpperCase()}`
+          : 'GEN-001';
+        db.prepare(
+          `INSERT INTO projects (id, organization_id, code, name, description, sector, donor_name, start_date, total_budget, currency, status, created_at)
+           VALUES (?, ?, ?, 'General Program', 'Default program auto-created for custom forms and data uploads', 'Multi-Sector', 'General Fund', ?, 0, 'INR', 'ACTIVE', ?)`
+        ).run(defaultProjectId, orgId, defaultCode, today, createdAtNow);
+        resolvedProject = { id: defaultProjectId, name: 'General Program' };
+      }
+    }
+
+    if (!resolvedProject) {
       res.status(404).json({ error: 'Project not found' });
       return;
     }
+    projectId = resolvedProject.id;
 
     const keys = fields.map((f: { fieldKey: string }) => String(f.fieldKey));
     if (new Set(keys).size !== keys.length) {
@@ -2897,7 +2977,12 @@ apiRouter.post(
       });
 
       db.exec('COMMIT');
-      res.status(201).json({ id: formId, title });
+      res.status(201).json({
+        id: formId,
+        title,
+        projectId: resolvedProject.id,
+        projectName: resolvedProject.name,
+      });
     } catch (err) {
       db.exec('ROLLBACK');
       console.error('Create form error:', err);

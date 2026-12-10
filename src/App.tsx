@@ -20,6 +20,12 @@ import {
 } from './lib/api';
 import { signOutGoogle } from './lib/googleAuth';
 import { auth, testConnection } from './lib/firebase';
+import {
+  isFirebaseReadyAndSignedIn,
+  loadWorkspaceBackupChunksFromFirestore,
+  saveWorkspaceBackupChunksToFirestore,
+  type FirestoreWorkspaceBackupChunk,
+} from './lib/firestoreService';
 import { FINANCE_ROLES, LEADERSHIP_ROLES, type AuthUser } from './types/mis';
 import { LoginView } from './components/auth/LoginView';
 import { Sidebar, type AppRoute } from './components/layout/Sidebar';
@@ -71,6 +77,7 @@ export default function App() {
   const [activeRoute, setActiveRoute] = useState<AppRoute>('dashboard');
   const [selectedReportKey, setSelectedReportKey] = useState<string>('module1_activities');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [cloudSyncRevision, setCloudSyncRevision] = useState(0);
   const { isOnline, simulatedOffline, setSimulatedOffline } = useOnlineStatus();
 
   const userRef = useRef<AuthUser | null>(null);
@@ -79,8 +86,126 @@ export default function App() {
     token: string | null;
     returnRoute: AppRoute;
   } | null>(null);
+  const cloudRestoredRef = useRef<boolean>(false);
+  const cloudBackupInFlightRef = useRef<Promise<void> | null>(null);
+  const cloudBackupTimerRef = useRef<number | null>(null);
   userRef.current = user;
   adminBackupRef.current = adminBackup;
+
+  function getActiveSuperAdminToken(): string | null {
+    if (userRef.current?.role === 'SUPER_ADMIN') {
+      return getAuthToken();
+    }
+    if (adminBackupRef.current?.user.role === 'SUPER_ADMIN' && adminBackupRef.current.token) {
+      return adminBackupRef.current.token;
+    }
+    return null;
+  }
+
+  async function waitForFirebaseAuthReady(timeoutMs = 1500): Promise<FirebaseUser | null> {
+    if (auth.currentUser) return auth.currentUser;
+    return new Promise<FirebaseUser | null>((resolve) => {
+      let settled = false;
+      const timer = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          unsubscribe();
+          resolve(auth.currentUser);
+        }
+      }, timeoutMs);
+      const unsubscribe = onAuthStateChanged(auth, (u) => {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timer);
+          unsubscribe();
+          resolve(u);
+        }
+      });
+    });
+  }
+
+  async function backupWorkspacesToCloud(explicitToken?: string | null): Promise<void> {
+    const token = explicitToken ?? getActiveSuperAdminToken();
+    if (!token || !isFirebaseReadyAndSignedIn()) return;
+
+    if (cloudBackupInFlightRef.current) {
+      await cloudBackupInFlightRef.current;
+      return;
+    }
+
+    const task = (async () => {
+      try {
+        const res = await fetch('/api/cloud-backup/export', {
+          credentials: 'same-origin',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+        });
+        if (!res.ok) return;
+        const body = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          chunks?: FirestoreWorkspaceBackupChunk[];
+        } | null;
+        if (!body?.ok || !Array.isArray(body.chunks)) return;
+        await saveWorkspaceBackupChunksToFirestore(body.chunks);
+      } catch {
+        // Non-blocking background backup; will retry on next mutation or logout
+      }
+    })();
+
+    cloudBackupInFlightRef.current = task;
+    try {
+      await task;
+    } finally {
+      if (cloudBackupInFlightRef.current === task) {
+        cloudBackupInFlightRef.current = null;
+      }
+    }
+  }
+
+  async function restoreWorkspacesFromCloudIfNeeded(explicitToken?: string | null): Promise<number> {
+    if (cloudRestoredRef.current) return 0;
+    const token = explicitToken ?? getActiveSuperAdminToken();
+    if (!token) return 0;
+
+    await waitForFirebaseAuthReady(1500);
+    if (!isFirebaseReadyAndSignedIn()) return 0;
+
+    cloudRestoredRef.current = true;
+    try {
+      const chunks = await loadWorkspaceBackupChunksFromFirestore();
+      if (chunks.length === 0) {
+        // No snapshot in Firestore yet — seed initial cloud backup from current workspace
+        void backupWorkspacesToCloud(token);
+        return 0;
+      }
+      const res = await fetch('/api/cloud-backup/restore', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ chunks }),
+      });
+      if (!res.ok) return 0;
+      const body = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        restoredRows?: number;
+      } | null;
+      const restoredRows = Number(body?.restoredRows ?? 0);
+      if (restoredRows > 0) {
+        setCloudSyncRevision((prev) => prev + 1);
+        window.dispatchEvent(new Event('impactmis:submissions-updated'));
+      }
+      return restoredRows;
+    } catch {
+      cloudRestoredRef.current = false;
+      return 0;
+    }
+  }
 
   async function tryFirebaseSuperAdminRestore(
     explicitFbUser?: FirebaseUser | null
@@ -89,25 +214,7 @@ export default function App() {
       const fbUser =
         explicitFbUser !== undefined
           ? explicitFbUser
-          : auth.currentUser ??
-            (await new Promise<FirebaseUser | null>((resolve) => {
-              let settled = false;
-              const timer = window.setTimeout(() => {
-                if (!settled) {
-                  settled = true;
-                  unsubscribe();
-                  resolve(auth.currentUser);
-                }
-              }, 2000);
-              const unsubscribe = onAuthStateChanged(auth, (u) => {
-                if (!settled) {
-                  settled = true;
-                  window.clearTimeout(timer);
-                  unsubscribe();
-                  resolve(u);
-                }
-              });
-            }));
+          : await waitForFirebaseAuthReady(2000);
 
       if (!fbUser || !fbUser.email) return null;
       const idToken = await fbUser.getIdToken();
@@ -147,6 +254,13 @@ export default function App() {
         if (cancelled) return;
         if (res.authenticated && res.user) {
           if (res.token) setAuthToken(res.token);
+          if (res.user.role === 'SUPER_ADMIN') {
+            await Promise.race([
+              restoreWorkspacesFromCloudIfNeeded(res.token ?? getAuthToken()),
+              new Promise<void>((resolve) => window.setTimeout(resolve, 4500)),
+            ]);
+          }
+          if (cancelled) return;
           setUser(res.user);
           setActiveRoute(defaultRouteFor(res.user));
           return;
@@ -155,6 +269,13 @@ export default function App() {
         const restored = await tryFirebaseSuperAdminRestore();
         if (cancelled) return;
         if (restored) {
+          if (restored.user.role === 'SUPER_ADMIN') {
+            await Promise.race([
+              restoreWorkspacesFromCloudIfNeeded(restored.token),
+              new Promise<void>((resolve) => window.setTimeout(resolve, 4500)),
+            ]);
+          }
+          if (cancelled) return;
           setUser(restored.user);
           setActiveRoute(defaultRouteFor(restored.user));
         } else {
@@ -171,6 +292,30 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  // Automatically back up full workspace to Firebase Firestore 2 seconds after any create/update/delete
+  useEffect(() => {
+    if (!user) return;
+    const handleMutation = () => {
+      if (!getActiveSuperAdminToken() || !isFirebaseReadyAndSignedIn()) return;
+      if (cloudBackupTimerRef.current !== null) {
+        window.clearTimeout(cloudBackupTimerRef.current);
+      }
+      cloudBackupTimerRef.current = window.setTimeout(() => {
+        cloudBackupTimerRef.current = null;
+        void backupWorkspacesToCloud();
+      }, 2000);
+    };
+
+    window.addEventListener('impactmis:data-mutated', handleMutation);
+    return () => {
+      window.removeEventListener('impactmis:data-mutated', handleMutation);
+      if (cloudBackupTimerRef.current !== null) {
+        window.clearTimeout(cloudBackupTimerRef.current);
+        cloudBackupTimerRef.current = null;
+      }
+    };
+  }, [user, adminBackup]);
 
   useEffect(() => {
     registerSessionRecoveryHandler(async () => {
@@ -292,6 +437,10 @@ export default function App() {
     setAdminBackup(null);
     setUser(nextUser);
     setActiveRoute(defaultRouteFor(nextUser));
+    if (nextUser.role === 'SUPER_ADMIN') {
+      cloudRestoredRef.current = false;
+      void restoreWorkspacesFromCloudIfNeeded(getAuthToken());
+    }
   }
 
   function handleStartImpersonation(targetUser: AuthUser, targetToken: string) {
@@ -311,6 +460,9 @@ export default function App() {
 
   function handleReturnToAdmin() {
     if (!adminBackup) return;
+    if (adminBackup.user.role === 'SUPER_ADMIN' && adminBackup.token) {
+      void backupWorkspacesToCloud(adminBackup.token);
+    }
     setAuthToken(adminBackup.token);
     setUser(adminBackup.user);
     setActiveRoute(adminBackup.returnRoute);
@@ -318,7 +470,20 @@ export default function App() {
     setMobileMenuOpen(false);
   }
 
-  function handleLogout() {
+  async function handleLogout() {
+    if (cloudBackupTimerRef.current !== null) {
+      window.clearTimeout(cloudBackupTimerRef.current);
+      cloudBackupTimerRef.current = null;
+    }
+    // Flush latest workspace snapshot to Firebase Firestore BEFORE signing out of Google Auth
+    const superToken = getActiveSuperAdminToken();
+    if (superToken && isFirebaseReadyAndSignedIn()) {
+      await Promise.race([
+        backupWorkspacesToCloud(superToken),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 4000)),
+      ]);
+    }
+    cloudRestoredRef.current = false;
     void apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     setAuthToken(null);
     setAdminBackup(null);
@@ -422,7 +587,7 @@ export default function App() {
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-28 md:pb-12">
           {effectiveRoute === 'super-admin' && (
-            <SuperAdminView onImpersonateStaff={handleStartImpersonation} />
+            <SuperAdminView key={cloudSyncRevision} onImpersonateStaff={handleStartImpersonation} />
           )}
           {effectiveRoute === 'ngo-profile' && (
             <NgoProfileView

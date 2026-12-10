@@ -39,3 +39,17 @@ test('user_preferences forbids collection listing (PII isolation)', () => {
   const prefBlock = rulesText.slice(rulesText.indexOf('match /user_preferences/{userId}'));
   assert.ok(prefBlock.includes('allow list: if false;'));
 });
+
+test('workspace_records cloud backup collection is strictly admin-only and bounded', () => {
+  const wsIdx = rulesText.indexOf('match /workspace_records/{recordId}');
+  assert.ok(wsIdx > 0, 'Expected match /workspace_records/{recordId} block');
+  const wsBlock = rulesText.slice(wsIdx, rulesText.indexOf('// Default deny', wsIdx));
+  assert.ok(wsBlock.includes('allow get: if isValidId(recordId) && isAdmin();'));
+  assert.ok(wsBlock.includes('allow list: if isAdmin();'));
+  assert.ok(wsBlock.includes('isValidWorkspaceRecord(incoming())'));
+  assert.ok(wsBlock.includes('incoming().tableName == existing().tableName'));
+  assert.ok(wsBlock.includes('incoming().chunkIndex == existing().chunkIndex'));
+  assert.ok(rulesText.includes('data.rows.size() <= 200'));
+  assert.ok(rulesText.includes('data.rows[0] is map'));
+});
+

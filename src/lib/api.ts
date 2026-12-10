@@ -110,6 +110,16 @@ export async function apiFetch<T = unknown>(
     throw new Error(message);
   }
 
+  const method = String(options.method ?? 'GET').toUpperCase();
+  if (
+    typeof window !== 'undefined' &&
+    (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') &&
+    !url.startsWith('/api/auth/') &&
+    !url.startsWith('/api/cloud-backup/')
+  ) {
+    window.dispatchEvent(new Event('impactmis:data-mutated'));
+  }
+
   if (contentType.includes('application/json')) {
     return (await res.json()) as T;
   }
