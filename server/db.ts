@@ -422,6 +422,18 @@ registerSessionStore({
   if (!finCols.has('payment_mode')) db.exec(`ALTER TABLE financial_transactions ADD COLUMN payment_mode TEXT`);
   if (!finCols.has('receipt_url')) db.exec(`ALTER TABLE financial_transactions ADD COLUMN receipt_url TEXT`);
   if (!finCols.has('approved_by_id')) db.exec(`ALTER TABLE financial_transactions ADD COLUMN approved_by_id TEXT`);
+  if (!finCols.has('uc_category')) db.exec(`ALTER TABLE financial_transactions ADD COLUMN uc_category TEXT`);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS uc_budget_heads (
+      id TEXT PRIMARY KEY,
+      organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      uc_category TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(organization_id, name)
+    );
+  `);
 })();
 
 export function uid(prefix: string): string {

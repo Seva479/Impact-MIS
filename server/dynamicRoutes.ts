@@ -14,6 +14,42 @@ import {
   type GeoLevel,
 } from '../src/utils/dynamicEngine.ts';
 import { FINANCE_ROLES, LEADERSHIP_ROLES, type FormField, type SystemRole } from '../src/types/mis.ts';
+import {
+  UC_CATEGORIES,
+  classifyUcCategory,
+  type UcCategoryKey,
+} from '../src/utils/ucExcelGenerator.ts';
+
+const VALID_UC_CATEGORY_KEYS = new Set<UcCategoryKey>(UC_CATEGORIES.map((c) => c.key));
+
+function resolveEntryType(raw: unknown): 'EXPENDITURE' | 'FUND_GRANT' | 'INCOME' {
+  const s = String(raw ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_');
+  if (s === 'INCOME' || s === 'DONATION' || s === 'INTEREST') return 'INCOME';
+  if (s === 'FUND_GRANT' || s === 'GRANT' || s === 'GRANT_RECEIPT') return 'FUND_GRANT';
+  return 'EXPENDITURE';
+}
+
+function resolveUcCategory(
+  raw: unknown,
+  budgetHead: string,
+  savedHeadMap?: Map<string, UcCategoryKey>
+): UcCategoryKey {
+  const upper = String(raw ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_') as UcCategoryKey;
+  if (VALID_UC_CATEGORY_KEYS.has(upper)) {
+    return upper;
+  }
+  const matchedSaved = savedHeadMap?.get(budgetHead.trim().toLowerCase());
+  if (matchedSaved && VALID_UC_CATEGORY_KEYS.has(matchedSaved)) {
+    return matchedSaved;
+  }
+  return classifyUcCategory(budgetHead);
+}
 
 const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -617,6 +653,142 @@ export function registerDynamicModuleRoutes(
     res.json({ syncedIds, skippedIds, errors });
   });
 
+  apiRouter.post('/daily-activities/bulk-import', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId;
+    if (!orgId) {
+      res.status(400).json({ error: 'Organization context required' });
+      return;
+    }
+
+    const rawRows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+    if (rawRows.length === 0) {
+      res.status(400).json({ error: 'No field activity rows provided for import.' });
+      return;
+    }
+    if (rawRows.length > 1000) {
+      res.status(400).json({ error: 'Maximum 1,000 field activity rows allowed per Excel upload.' });
+      return;
+    }
+
+    const importedIds: string[] = [];
+    const failedRows: {
+      rowNumber: number;
+      status: 'FAILED';
+      reason: string;
+      rawData?: Record<string, unknown>;
+    }[] = [];
+    const duplicateRows: {
+      rowNumber: number;
+      status: 'DUPLICATE';
+      reason: string;
+      rawData?: Record<string, unknown>;
+    }[] = [];
+
+    for (let i = 0; i < rawRows.length; i++) {
+      const item = (rawRows[i] ?? {}) as Record<string, unknown>;
+      const rowNumber = Number(item.rowNumber) || i + 2;
+      const rawData =
+        item.rawData && typeof item.rawData === 'object'
+          ? (item.rawData as Record<string, unknown>)
+          : undefined;
+
+      // Defensive resolution by title/name if IDs were omitted by API caller
+      let targetId = String(item.targetId ?? '').trim();
+      if (!targetId && item.targetTitle) {
+        const matchedTgt = db
+          .prepare(
+            `SELECT id FROM targets WHERE organization_id = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) LIMIT 1`
+          )
+          .get(orgId, String(item.targetTitle)) as { id: string } | undefined;
+        if (matchedTgt) targetId = matchedTgt.id;
+      }
+
+      let villageId = item.villageId ? String(item.villageId).trim() : null;
+      if (!villageId && item.villageName) {
+        const matchedVil = db
+          .prepare(
+            `SELECT id FROM villages WHERE organization_id = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1`
+          )
+          .get(orgId, String(item.villageName)) as { id: string } | undefined;
+        if (matchedVil) villageId = matchedVil.id;
+      }
+
+      const result = insertDailyActivityForUser(
+        user,
+        {
+          clientEntryId: item.clientEntryId ?? null,
+          entryMode: item.entryMode === 'ACTIVITY' ? 'ACTIVITY' : 'DAILY',
+          targetId,
+          projectId: item.projectId ?? null,
+          activityId: item.activityId ?? null,
+          geoLevel: item.geoLevel ?? 'VILLAGE',
+          districtId: item.districtId ?? null,
+          talukaId: item.talukaId ?? null,
+          villageId,
+          activityDate: String(item.activityDate ?? '').trim(),
+          achievedQty: Number(item.achievedQty ?? 0),
+          beneficiariesCount: Number(item.beneficiariesCount ?? 0),
+          remarks: item.remarks ?? '',
+          gpsLat: item.gpsLat ?? null,
+          gpsLng: item.gpsLng ?? null,
+          allowDuplicate: false,
+        },
+        { skipDuplicateReject: false }
+      );
+
+      if (result.isDuplicate || result.skipped) {
+        duplicateRows.push({
+          rowNumber,
+          status: 'DUPLICATE',
+          reason:
+            result.error ||
+            'Duplicate entry detected for the same Indicator, Village, and Date.',
+          rawData,
+        });
+      } else if (result.error) {
+        failedRows.push({
+          rowNumber,
+          status: 'FAILED',
+          reason: result.error,
+          rawData,
+        });
+      } else if (result.id) {
+        importedIds.push(result.id);
+      }
+    }
+
+    if (importedIds.length > 0) {
+      db.prepare(
+        `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+         VALUES (?, ?, ?, 'DAILY_ACTIVITY_BULK_IMPORTED', 'DailyActivityEntry', ?, ?, ?)`
+      ).run(
+        uid('aud'),
+        orgId,
+        user.id,
+        importedIds[0],
+        JSON.stringify({
+          totalUploaded: rawRows.length,
+          importedCount: importedIds.length,
+          failedCount: failedRows.length,
+          duplicateCount: duplicateRows.length,
+        }),
+        new Date().toISOString()
+      );
+    }
+
+    res.json({
+      ok: true,
+      totalUploaded: rawRows.length,
+      importedCount: importedIds.length,
+      failedCount: failedRows.length,
+      duplicateCount: duplicateRows.length,
+      importedIds,
+      failedRows,
+      duplicateRows,
+    });
+  });
+
   // =========================================================================
   // MODULE 2: GRANTS MASTER CONFIG + AUTO-DEFAULT EXPENDITURE ENTRY FORM
   // =========================================================================
@@ -873,15 +1045,54 @@ export function registerDynamicModuleRoutes(
       )
       .all(orgId);
 
-    const budgetHeads = Array.from(new Set(grants.map((g) => g.budgetHead).filter(Boolean)));
+    const savedUcHeads = db
+      .prepare(
+        `SELECT id, name, uc_category AS ucCategory
+         FROM uc_budget_heads
+         WHERE organization_id = ?
+         ORDER BY uc_category ASC, name ASC`
+      )
+      .all(orgId) as { id: string; name: string; ucCategory: UcCategoryKey }[];
+
+    const seenHeadNames = new Set<string>();
+    const ucBudgetHeads: { id?: string; name: string; ucCategory: UcCategoryKey; isCustom: boolean }[] = [];
+
+    for (const h of savedUcHeads) {
+      const key = h.name.trim().toLowerCase();
+      if (!key || seenHeadNames.has(key)) continue;
+      seenHeadNames.add(key);
+      ucBudgetHeads.push({
+        id: h.id,
+        name: h.name,
+        ucCategory: VALID_UC_CATEGORY_KEYS.has(h.ucCategory) ? h.ucCategory : classifyUcCategory(h.name),
+        isCustom: true,
+      });
+    }
+
+    for (const g of grants) {
+      const cleanName = (g.budgetHead ?? '').trim();
+      const key = cleanName.toLowerCase();
+      if (!cleanName || seenHeadNames.has(key)) continue;
+      seenHeadNames.add(key);
+      ucBudgetHeads.push({
+        name: cleanName,
+        ucCategory: classifyUcCategory(cleanName),
+        isCustom: false,
+      });
+    }
+
+    const budgetHeads = ucBudgetHeads.map((h) => h.name);
 
     res.json({
-      schemaVersion: `fin-dyn-${grants.length}-${projects.length}`,
+      schemaVersion: `fin-dyn-${grants.length}-${projects.length}-${savedUcHeads.length}`,
       generatedAt: new Date().toISOString(),
-      boundMasterTables: ['grants', 'projects', 'districts', 'villages', 'users'],
+      boundMasterTables: ['grants', 'projects', 'districts', 'villages', 'users', 'uc_budget_heads'],
       grants,
       summary,
       budgetHeads,
+      ucBudgetHeads,
+      ucCategories: UC_CATEGORIES,
+      entryTypes: ['EXPENDITURE', 'FUND_GRANT', 'INCOME'],
       projects,
       districts,
       villages,
@@ -891,11 +1102,82 @@ export function registerDynamicModuleRoutes(
     });
   });
 
+  apiRouter.post('/finance/budget-heads', requireFinanceAccess, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId!;
+    const name = String(req.body?.name ?? '').trim().slice(0, 120);
+    const rawUcCategory = String(req.body?.ucCategory ?? '')
+      .trim()
+      .toUpperCase() as UcCategoryKey;
+
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Budget Head name must be at least 2 characters.' });
+      return;
+    }
+    if (!VALID_UC_CATEGORY_KEYS.has(rawUcCategory)) {
+      res.status(400).json({ error: 'Please choose a valid UC Budget Head Category.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const existing = db
+      .prepare(`SELECT id FROM uc_budget_heads WHERE organization_id = ? AND LOWER(name) = LOWER(?)`)
+      .get(orgId, name) as { id: string } | undefined;
+
+    let headId: string;
+    if (existing) {
+      headId = existing.id;
+      db.prepare(`UPDATE uc_budget_heads SET name = ?, uc_category = ? WHERE id = ? AND organization_id = ?`).run(
+        name,
+        rawUcCategory,
+        headId,
+        orgId
+      );
+    } else {
+      headId = uid('ubh');
+      db.prepare(
+        `INSERT INTO uc_budget_heads (id, organization_id, name, uc_category, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(headId, orgId, name, rawUcCategory, now);
+    }
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'UC_BUDGET_HEAD_SAVED', 'UcBudgetHead', ?, ?, ?)`
+    ).run(uid('aud'), orgId, user.id, headId, JSON.stringify({ name, ucCategory: rawUcCategory }), now);
+
+    res.status(201).json({ id: headId, name, ucCategory: rawUcCategory });
+  });
+
+  apiRouter.delete('/finance/budget-heads/:id', requireFinanceAccess, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId!;
+    const id = String(req.params.id ?? '').trim();
+
+    const existing = db
+      .prepare(`SELECT id, name FROM uc_budget_heads WHERE id = ? AND organization_id = ?`)
+      .get(id, orgId) as { id: string; name: string } | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Custom UC Budget Head not found.' });
+      return;
+    }
+
+    db.prepare(`DELETE FROM uc_budget_heads WHERE id = ? AND organization_id = ?`).run(id, orgId);
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'UC_BUDGET_HEAD_DELETED', 'UcBudgetHead', ?, ?, ?)`
+    ).run(uid('aud'), orgId, user.id, id, JSON.stringify({ name: existing.name }), new Date().toISOString());
+
+    res.json({ ok: true, id });
+  });
+
   apiRouter.post('/finance/expenditure', requireFinanceAccess, (req: AuthedRequest, res) => {
     const user = req.authUser!;
     const orgId = user.organizationId!;
     const b = req.body ?? {};
 
+    const entryType = resolveEntryType(b.type ?? b.entryType);
     const grantId = b.grantId ? String(b.grantId).trim() : null;
     const projectId = String(b.projectId ?? '').trim();
     const budgetHead = String(b.budgetHead ?? '').trim();
@@ -921,6 +1203,12 @@ export function registerDynamicModuleRoutes(
       return;
     }
 
+    const savedHeadRows = db
+      .prepare(`SELECT name, uc_category AS ucCategory FROM uc_budget_heads WHERE organization_id = ?`)
+      .all(orgId) as { name: string; ucCategory: UcCategoryKey }[];
+    const savedHeadMap = new Map(savedHeadRows.map((h) => [h.name.trim().toLowerCase(), h.ucCategory]));
+    const ucCategory = resolveUcCategory(b.ucCategory, budgetHead, savedHeadMap);
+
     let fundType: FundType = 'RESTRICTED';
     let resolvedDistrictId: string | null = null;
 
@@ -934,6 +1222,8 @@ export function registerDynamicModuleRoutes(
       }
       fundType = grant.fund_type === 'UNRESTRICTED' ? 'UNRESTRICTED' : 'RESTRICTED';
       resolvedDistrictId = grant.district_id;
+    } else if (entryType === 'INCOME') {
+      fundType = 'UNRESTRICTED';
     }
 
     let validVillageId: string | null = null;
@@ -967,22 +1257,24 @@ export function registerDynamicModuleRoutes(
     const now = new Date().toISOString();
     db.prepare(
       `INSERT INTO financial_transactions (
-         id, organization_id, project_id, activity_id, grant_id, budget_head, fund_type,
+         id, organization_id, project_id, activity_id, grant_id, budget_head, uc_category, fund_type,
          village_id, district_id, payment_mode, receipt_url, approved_by_id,
          type, category, amount, currency, transaction_date, voucher_number, vendor_or_donor, description, recorded_by_id, status
-       ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 'EXPENDITURE', ?, ?, 'INR', ?, ?, ?, ?, ?, ?)`
+       ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       orgId,
       projectId,
       grantId,
       budgetHead,
+      ucCategory,
       fundType,
       validVillageId,
       resolvedDistrictId,
       paymentMode,
       receiptUrl,
       validApprovedById,
+      entryType,
       budgetHead,
       amount,
       transactionDate,
@@ -993,19 +1285,27 @@ export function registerDynamicModuleRoutes(
       status
     );
 
+    const auditAction =
+      entryType === 'INCOME'
+        ? 'INCOME_CREATED'
+        : entryType === 'FUND_GRANT'
+        ? 'GRANT_RECEIPT_CREATED'
+        : 'EXPENDITURE_CREATED';
+
     db.prepare(
       `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
-       VALUES (?, ?, ?, 'EXPENDITURE_CREATED', 'FinancialTransaction', ?, ?, ?)`
+       VALUES (?, ?, ?, ?, 'FinancialTransaction', ?, ?, ?)`
     ).run(
       uid('aud'),
       orgId,
       user.id,
+      auditAction,
       id,
-      JSON.stringify({ grantId, budgetHead, amount, paymentMode, status }),
+      JSON.stringify({ type: entryType, grantId, budgetHead, ucCategory, amount, paymentMode, status }),
       now
     );
 
-    res.status(201).json({ id, receiptUrl });
+    res.status(201).json({ id, type: entryType, ucCategory, receiptUrl });
   });
 
   apiRouter.post('/finance/expenditures/bulk-import', requireFinanceAccess, (req: AuthedRequest, res) => {
@@ -1014,11 +1314,11 @@ export function registerDynamicModuleRoutes(
     const rawRows = req.body?.rows;
 
     if (!Array.isArray(rawRows) || rawRows.length === 0) {
-      res.status(400).json({ error: 'At least one expenditure row is required for bulk upload.' });
+      res.status(400).json({ error: 'At least one finance row is required for bulk upload.' });
       return;
     }
     if (rawRows.length > 1000) {
-      res.status(400).json({ error: 'Maximum 1,000 expenditure rows can be uploaded at once.' });
+      res.status(400).json({ error: 'Maximum 1,000 finance rows can be uploaded at once.' });
       return;
     }
 
@@ -1042,22 +1342,26 @@ export function registerDynamicModuleRoutes(
     const orgVillages = db
       .prepare(`SELECT id, name, district_id FROM villages WHERE organization_id = ?`)
       .all(orgId) as { id: string; name: string; district_id: string }[];
+    const savedHeadRows = db
+      .prepare(`SELECT name, uc_category AS ucCategory FROM uc_budget_heads WHERE organization_id = ?`)
+      .all(orgId) as { name: string; ucCategory: UcCategoryKey }[];
 
     const projectByCode = new Map(orgProjects.map((p) => [p.code.trim().toLowerCase(), p]));
     const projectByName = new Map(orgProjects.map((p) => [p.name.trim().toLowerCase(), p]));
     const projectById = new Map(orgProjects.map((p) => [p.id, p]));
     const grantByName = new Map(orgGrants.map((g) => [g.name.trim().toLowerCase(), g]));
     const villageByName = new Map(orgVillages.map((v) => [v.name.trim().toLowerCase(), v]));
+    const savedHeadMap = new Map(savedHeadRows.map((h) => [h.name.trim().toLowerCase(), h.ucCategory]));
 
     const allowedModes = new Set(['NEFT_RTGS', 'PFMS', 'UPI', 'CHEQUE', 'CASH']);
     const allowedStatuses = new Set(['DRAFT', 'SUBMITTED', 'APPROVED', 'PAID']);
 
     const insertStmt = db.prepare(
       `INSERT INTO financial_transactions (
-         id, organization_id, project_id, activity_id, grant_id, budget_head, fund_type,
+         id, organization_id, project_id, activity_id, grant_id, budget_head, uc_category, fund_type,
          village_id, district_id, payment_mode, receipt_url, approved_by_id,
          type, category, amount, currency, transaction_date, voucher_number, vendor_or_donor, description, recorded_by_id, status
-       ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, 'EXPENDITURE', ?, ?, 'INR', ?, ?, ?, ?, ?, ?)`
+       ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?)`
     );
 
     const errors: { rowNumber: number; message: string }[] = [];
@@ -1072,6 +1376,7 @@ export function registerDynamicModuleRoutes(
         const rowNumber =
           typeof r.rowNumber === 'number' && Number.isInteger(r.rowNumber) ? r.rowNumber : i + 2;
 
+        const entryType = resolveEntryType(r.entryType ?? r.type);
         const projectRef = String(r.projectCodeOrName ?? r.projectCode ?? r.projectName ?? '')
           .trim()
           .slice(0, 160);
@@ -1146,8 +1451,11 @@ export function registerDynamicModuleRoutes(
           continue;
         }
 
+        const ucCategory = resolveUcCategory(r.ucCategory, budgetHead, savedHeadMap);
         const fundType: FundType =
-          matchedGrant?.fund_type === 'UNRESTRICTED' ? 'UNRESTRICTED' : 'RESTRICTED';
+          matchedGrant?.fund_type === 'UNRESTRICTED' || (!matchedGrant && entryType === 'INCOME')
+            ? 'UNRESTRICTED'
+            : 'RESTRICTED';
         let resolvedDistrictId: string | null = matchedGrant?.district_id ?? null;
         let validVillageId: string | null = matchedGrant?.village_id ?? null;
 
@@ -1171,11 +1479,13 @@ export function registerDynamicModuleRoutes(
           matchedProject.id,
           matchedGrant?.id ?? null,
           budgetHead,
+          ucCategory,
           fundType,
           validVillageId,
           resolvedDistrictId,
           paymentMode,
           approverId,
+          entryType,
           budgetHead,
           roundedAmt,
           transactionDate,

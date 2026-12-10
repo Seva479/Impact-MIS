@@ -16,6 +16,7 @@ import {
   type ExpenditureTemplateContext,
   type ParsedExpenditureWorkbook,
 } from '../../utils/expenditureBulkExcel';
+import { UC_CATEGORIES } from '../../utils/ucExcelGenerator';
 
 interface BulkExpenditureResponse {
   ok: boolean;
@@ -126,10 +127,10 @@ export const ExpenditureBulkImportModal: React.FC<Props> = ({
             </div>
             <div>
               <h2 id="expenditure-bulk-upload-title" className="text-base font-bold text-white">
-                Expenditure Entry — Bulk Excel Upload
+                Finance Entry (Income, Grant &amp; Expenditure) — Bulk Excel Upload
               </h2>
               <p className="text-xs text-emerald-200/85 mt-0.5">
-                Download the ready-to-fill Expenditure Excel Template (.xlsx) and upload multiple vouchers at once.
+                Download the ready-to-fill Finance Excel Template (.xlsx) with Entry Types &amp; UC Budget Heads and upload multiple entries at once.
               </p>
             </div>
           </div>
@@ -148,9 +149,9 @@ export const ExpenditureBulkImportModal: React.FC<Props> = ({
           {/* Step 1: Download Template */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/60 p-4">
             <div className="text-xs text-emerald-950">
-              <div className="font-bold">Step 1: Download Expenditure Excel Template (.xlsx)</div>
+              <div className="font-bold">Step 1: Download Finance Entry Excel Template (.xlsx)</div>
               <div className="text-emerald-800/80 mt-0.5">
-                Includes formatted columns, DD/MM/YYYY date sample, and a Reference_Lists sheet with your active Projects, Grants, and Villages.
+                Includes Entry Type (EXPENDITURE/GRANT/INCOME), UC Budget Head Category, DD/MM/YYYY date sample, and Reference_Lists with your active Projects, Grants, and UC Heads.
               </div>
             </div>
             <button
@@ -228,41 +229,67 @@ export const ExpenditureBulkImportModal: React.FC<Props> = ({
                     <thead className="bg-emerald-50 text-emerald-900 font-semibold sticky top-0">
                       <tr>
                         <th className="px-2.5 py-2">Row</th>
+                        <th className="px-2.5 py-2">Type</th>
                         <th className="px-2.5 py-2">Date</th>
                         <th className="px-2.5 py-2">Project / Grant</th>
-                        <th className="px-2.5 py-2">Budget Head</th>
+                        <th className="px-2.5 py-2">UC Head &amp; Budget Head</th>
                         <th className="px-2.5 py-2">Voucher</th>
-                        <th className="px-2.5 py-2">Mode</th>
                         <th className="px-2.5 py-2 text-right">Amount (₹)</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-emerald-50">
-                      {parsed.rows.slice(0, 12).map((row) => (
-                        <tr key={row.rowNumber} className="hover:bg-emerald-50/30">
-                          <td className="px-2.5 py-1.5 font-mono text-slate-400">{row.rowNumber}</td>
-                          <td className="px-2.5 py-1.5 whitespace-nowrap tabular-nums">
-                            {formatDateDDMMYYYY(row.transactionDate)}
-                          </td>
-                          <td className="px-2.5 py-1.5">
-                            <div className="font-semibold text-emerald-950 truncate max-w-[160px]">
-                              {row.projectCodeOrName || 'Auto from Grant'}
-                            </div>
-                            {row.grantName && (
-                              <div className="text-[11px] text-slate-500 truncate max-w-[160px]">
-                                {row.grantName}
+                      {parsed.rows.slice(0, 12).map((row) => {
+                        const ucDef = UC_CATEGORIES.find((c) => c.key === row.ucCategory);
+                        const typeLabel =
+                          row.entryType === 'FUND_GRANT'
+                            ? 'GRANT'
+                            : row.entryType === 'INCOME'
+                            ? 'INCOME'
+                            : 'EXPENDITURE';
+                        return (
+                          <tr key={row.rowNumber} className="hover:bg-emerald-50/30">
+                            <td className="px-2.5 py-1.5 font-mono text-slate-400">{row.rowNumber}</td>
+                            <td className="px-2.5 py-1.5">
+                              <span
+                                className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                  row.entryType === 'INCOME'
+                                    ? 'bg-sky-100 text-sky-800'
+                                    : row.entryType === 'FUND_GRANT'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-amber-100 text-amber-900'
+                                }`}
+                              >
+                                {typeLabel}
+                              </span>
+                            </td>
+                            <td className="px-2.5 py-1.5 whitespace-nowrap tabular-nums">
+                              {formatDateDDMMYYYY(row.transactionDate)}
+                            </td>
+                            <td className="px-2.5 py-1.5">
+                              <div className="font-semibold text-emerald-950 truncate max-w-[150px]">
+                                {row.projectCodeOrName || 'Auto from Grant'}
                               </div>
-                            )}
-                          </td>
-                          <td className="px-2.5 py-1.5 text-slate-700">{row.budgetHead || 'From Grant'}</td>
-                          <td className="px-2.5 py-1.5 font-mono text-slate-600">
-                            {row.voucherNumber || '—'}
-                          </td>
-                          <td className="px-2.5 py-1.5 text-slate-600">{row.paymentMode}</td>
-                          <td className="px-2.5 py-1.5 text-right font-semibold tabular-nums text-emerald-900">
-                            ₹{row.amount.toLocaleString('en-IN')}
-                          </td>
-                        </tr>
-                      ))}
+                              {row.grantName && (
+                                <div className="text-[11px] text-slate-500 truncate max-w-[150px]">
+                                  {row.grantName}
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-slate-700">
+                              <div className="font-medium text-emerald-950">{row.budgetHead || 'From Grant'}</div>
+                              <div className="text-[11px] text-emerald-700">
+                                {ucDef ? ucDef.label : row.ucCategory}
+                              </div>
+                            </td>
+                            <td className="px-2.5 py-1.5 font-mono text-slate-600">
+                              {row.voucherNumber || '—'}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right font-semibold tabular-nums text-emerald-900">
+                              ₹{row.amount.toLocaleString('en-IN')}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

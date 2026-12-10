@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
 import {
   buildExpenditureTemplateWorkbook,
+  normalizeEntryType,
   normalizeImportStatus,
   normalizePaymentMode,
+  normalizeUcCategory,
   parseAmountINR,
   parseExpenditureExcelBuffer,
 } from './expenditureBulkExcel';
@@ -29,9 +31,11 @@ test('buildExpenditureTemplateWorkbook creates Expenditures and Reference_Lists 
 
   assert.equal(parsed.errors.length, 0);
   assert.equal(parsed.rows.length, 1);
+  assert.equal(parsed.rows[0].entryType, 'EXPENDITURE');
   assert.equal(parsed.rows[0].projectCodeOrName, 'WAT-2026');
   assert.equal(parsed.rows[0].grantName, 'Tata Water Grant FY26');
   assert.equal(parsed.rows[0].budgetHead, 'Civil Works & Pipelines');
+  assert.equal(parsed.rows[0].ucCategory, 'CAPEX');
   assert.equal(parsed.rows[0].villageName, 'Velhe');
   assert.equal(parsed.rows[0].voucherNumber, 'VCH-2026-001');
   assert.equal(parsed.rows[0].amount, 15000);
@@ -43,8 +47,10 @@ test('buildExpenditureTemplateWorkbook creates Expenditures and Reference_Lists 
 test('parseExpenditureExcelBuffer parses DD/MM/YYYY, DDMMYYYY, Excel serial dates, and ₹ formatted amounts', () => {
   const sheetData = [
     {
+      'Entry Type (EXPENDITURE/GRANT/INCOME)': 'GRANT',
       'Project Code': 'PRJ-A',
       'Grant Name': 'Health Grant',
+      'UC Budget Head Category': '2. CAPEX',
       'Budget Head': 'Medical Kits',
       'Village': 'Bhor',
       'Voucher No': 'V-101',
@@ -56,15 +62,17 @@ test('parseExpenditureExcelBuffer parses DD/MM/YYYY, DDMMYYYY, Excel serial date
       'Remarks': 'Camp supplies',
     },
     {
+      'Entry Type (EXPENDITURE/GRANT/INCOME)': 'INCOME',
       'Project Code': 'PRJ-B',
       'Grant Name': '',
-      'Budget Head': 'Training',
+      'UC Budget Head Category': '5. Administration cost',
+      'Budget Head': 'Bank Interest',
       'Village': '',
       'Voucher No': 'V-102',
       'Date (DD/MM/YYYY)': '01042026',
       'Amount (INR)': 'Rs. 8,000',
       'Payment Mode': 'Cash',
-      'Vendor / Payee': 'Local Hall',
+      'Vendor / Payee': 'SBI Interest',
       'Status': 'draft',
       'Remarks': '',
     },
@@ -92,16 +100,22 @@ test('parseExpenditureExcelBuffer parses DD/MM/YYYY, DDMMYYYY, Excel serial date
   assert.equal(parsed.errors.length, 0);
   assert.equal(parsed.rows.length, 3);
 
+  assert.equal(parsed.rows[0].entryType, 'FUND_GRANT');
+  assert.equal(parsed.rows[0].ucCategory, 'CAPEX');
   assert.equal(parsed.rows[0].transactionDate, '2026-08-15');
   assert.equal(parsed.rows[0].amount, 125500.5);
   assert.equal(parsed.rows[0].paymentMode, 'UPI');
   assert.equal(parsed.rows[0].status, 'APPROVED');
 
+  assert.equal(parsed.rows[1].entryType, 'INCOME');
+  assert.equal(parsed.rows[1].ucCategory, 'ADMIN');
   assert.equal(parsed.rows[1].transactionDate, '2026-04-01');
   assert.equal(parsed.rows[1].amount, 8000);
   assert.equal(parsed.rows[1].paymentMode, 'CASH');
   assert.equal(parsed.rows[1].status, 'DRAFT');
 
+  assert.equal(parsed.rows[2].entryType, 'EXPENDITURE');
+  assert.equal(parsed.rows[2].ucCategory, 'TRAVEL');
   assert.equal(parsed.rows[2].transactionDate, '2026-04-15');
   assert.equal(parsed.rows[2].paymentMode, 'CHEQUE');
   assert.equal(parsed.rows[2].status, 'PAID');
@@ -141,7 +155,21 @@ test('parseExpenditureExcelBuffer reports clear row-level errors for invalid row
   assert.match(parsed.errors[0].message, /DD\/MM\/YYYY/i);
 });
 
-test('payment mode, status, and INR amount helpers normalize safely', () => {
+test('entry type, UC category, payment mode, status, and INR amount helpers normalize safely', () => {
+  assert.equal(normalizeEntryType('Income'), 'INCOME');
+  assert.equal(normalizeEntryType('Grant'), 'FUND_GRANT');
+  assert.equal(normalizeEntryType('FUND_GRANT'), 'FUND_GRANT');
+  assert.equal(normalizeEntryType('Expenditure'), 'EXPENDITURE');
+  assert.equal(normalizeEntryType(''), 'EXPENDITURE');
+
+  assert.equal(normalizeUcCategory('1a. Salaries & Consultancy – Program staff'), 'SALARY_PROGRAM');
+  assert.equal(normalizeUcCategory('1b. Salaries & Consultancy – Admin staff'), 'SALARY_ADMIN');
+  assert.equal(normalizeUcCategory('2. CAPEX'), 'CAPEX');
+  assert.equal(normalizeUcCategory('3. Travel / Boarding & Lodging'), 'TRAVEL');
+  assert.equal(normalizeUcCategory('4. Program expenses'), 'PROGRAM');
+  assert.equal(normalizeUcCategory('5. Administration cost'), 'ADMIN');
+  assert.equal(normalizeUcCategory('', 'Solar Equipment Purchase'), 'CAPEX');
+
   assert.equal(normalizePaymentMode('NEFT / RTGS'), 'NEFT_RTGS');
   assert.equal(normalizePaymentMode('pfms'), 'PFMS');
   assert.equal(normalizePaymentMode('GPay'), 'UPI');

@@ -2497,6 +2497,63 @@ apiRouter.patch(
   }
 );
 
+apiRouter.delete(
+  '/targets/:id',
+  requireRole(LEADERSHIP_ROLES),
+  (req: AuthedRequest, res) => {
+    const orgId = req.authUser?.organizationId;
+    const targetId = String(req.params.id ?? '').trim();
+    if (!orgId || !targetId) {
+      res.status(400).json({ error: 'Invalid target identifier' });
+      return;
+    }
+
+    const existing = db
+      .prepare(`SELECT id, title, project_id FROM targets WHERE id = ? AND organization_id = ?`)
+      .get(targetId, orgId) as { id: string; title: string; project_id: string } | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Indicator target not found' });
+      return;
+    }
+
+    const linkedEntries = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM daily_activity_entries WHERE target_id = ? AND organization_id = ?`
+      )
+      .get(targetId, orgId) as { cnt: number };
+
+    db.prepare(`DELETE FROM daily_activity_entries WHERE target_id = ? AND organization_id = ?`).run(
+      targetId,
+      orgId
+    );
+    db.prepare(`DELETE FROM targets WHERE id = ? AND organization_id = ?`).run(targetId, orgId);
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'TARGET_DELETED', 'TARGET', ?, ?, ?)`
+    ).run(
+      uid('aud'),
+      orgId,
+      req.authUser!.id,
+      targetId,
+      JSON.stringify({
+        title: existing.title,
+        projectId: existing.project_id,
+        removedActivityEntriesCount: Number(linkedEntries?.cnt ?? 0),
+      }),
+      new Date().toISOString()
+    );
+
+    res.json({
+      deleted: true,
+      id: targetId,
+      title: existing.title,
+      removedActivityEntriesCount: Number(linkedEntries?.cnt ?? 0),
+    });
+  }
+);
+
 apiRouter.post(
   '/workspace/master-bulk-import',
   requireRole(LEADERSHIP_ROLES),
@@ -3660,6 +3717,7 @@ apiRouter.get('/finance', requireFinanceAccess, (req: AuthedRequest, res) => {
       grantId: r.grant_id ? String(r.grant_id) : null,
       grantName: r.grant_name ? String(r.grant_name) : null,
       budgetHead: r.budget_head ? String(r.budget_head) : String(r.category),
+      ucCategory: r.uc_category ? String(r.uc_category) : null,
       fundType: r.fund_type ? String(r.fund_type) : 'RESTRICTED',
       villageId: r.village_id ? String(r.village_id) : null,
       villageName: r.village_name ? String(r.village_name) : null,

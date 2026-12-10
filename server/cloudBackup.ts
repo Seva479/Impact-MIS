@@ -11,6 +11,7 @@ export const BACKUP_TABLES = [
   'targets',
   'user_assignments',
   'grants',
+  'uc_budget_heads',
   'financial_transactions',
   'daily_activity_entries',
   'form_templates',
@@ -144,6 +145,7 @@ const TABLE_COLUMNS: Record<BackupTableName, readonly string[]> = {
     'created_by_id',
     'created_at',
   ],
+  uc_budget_heads: ['id', 'organization_id', 'name', 'uc_category', 'created_at'],
   financial_transactions: [
     'id',
     'organization_id',
@@ -151,6 +153,7 @@ const TABLE_COLUMNS: Record<BackupTableName, readonly string[]> = {
     'activity_id',
     'grant_id',
     'budget_head',
+    'uc_category',
     'fund_type',
     'village_id',
     'district_id',

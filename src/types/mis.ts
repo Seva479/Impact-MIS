@@ -327,6 +327,7 @@ export interface FinancialTransaction {
   grantId?: string | null;
   grantName?: string | null;
   budgetHead?: string | null;
+  ucCategory?: string | null;
   fundType?: 'RESTRICTED' | 'UNRESTRICTED';
   villageId?: string | null;
   villageName?: string | null;

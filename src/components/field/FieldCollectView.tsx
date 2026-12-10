@@ -4,12 +4,14 @@ import {
   Camera,
   CheckCircle2,
   CloudOff,
+  Download,
   FileSpreadsheet,
   Loader2,
   MapPin,
   RefreshCw,
   Send,
   Sparkles,
+  Upload,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -17,7 +19,9 @@ import { apiFetch, fileToBase64 } from '../../lib/api';
 import { addCustomFormSubmissionInFirestore } from '../../lib/firestoreService';
 import { useI18n } from '../../lib/i18n';
 import { formatDateDDMMYYYY, formatDateTimeDDMMYYYY } from '../../utils/dateFormat';
+import { downloadFieldActivityTemplate } from '../../utils/fieldActivityBulkExcel';
 import { DateInputDDMMYYYY } from '../common/DateInputDDMMYYYY';
+import { FieldActivityBulkImportModal } from './FieldActivityBulkImportModal';
 import {
   cacheDefaultFieldSchema,
   cacheFormsAndVillages,
@@ -99,6 +103,7 @@ export const FieldCollectView: React.FC<{
   const [syncing, setSyncing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [bulkModalOpen, setBulkModalOpen] = useState(false);
 
   const refreshQueues = useCallback(async () => {
     const [qForms, qActs] = await Promise.all([
@@ -691,7 +696,7 @@ export const FieldCollectView: React.FC<{
           onSubmit={handleSubmitDefaultActivity}
           className="rounded-2xl border border-emerald-100 bg-white p-6 shadow-sm space-y-5"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-50 pb-3">
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-emerald-50 pb-4">
             <div>
               <h2 className="text-base font-bold text-emerald-950">
                 {entryMode === 'DAILY'
@@ -706,6 +711,24 @@ export const FieldCollectView: React.FC<{
                 Live-bound to Admin Targets, Projects &amp; Villages ({schema?.targets.length ?? 0}{' '}
                 assigned indicators · {schema?.villages.length ?? 0} assigned villages)
               </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => downloadFieldActivityTemplate(schema)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 whitespace-nowrap transition-colors cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5 text-emerald-700" />
+                Download Excel Template
+              </button>
+              <button
+                type="button"
+                onClick={() => setBulkModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-800 whitespace-nowrap transition-colors cursor-pointer"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Upload Excel File
+              </button>
             </div>
           </div>
 
@@ -1358,6 +1381,18 @@ export const FieldCollectView: React.FC<{
           </div>
         </div>
       )}
+
+      <FieldActivityBulkImportModal
+        open={bulkModalOpen}
+        isOnline={isOnline}
+        schema={schema}
+        existingKeys={existingKeys}
+        onClose={() => setBulkModalOpen(false)}
+        onImported={(summaryMessage) => {
+          setNotice(summaryMessage);
+          void loadMetadata();
+        }}
+      />
     </div>
   );
 };

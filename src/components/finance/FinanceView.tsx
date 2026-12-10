@@ -1,17 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
+  ArrowDownLeft,
+  ArrowUpRight,
   CheckCircle2,
+  Coins,
   Download,
   ExternalLink,
   FileSpreadsheet,
   FileText,
+  FolderPlus,
   Landmark,
   Loader2,
   Plus,
   Receipt,
   Sparkles,
+  Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { apiFetch, fileToBase64 } from '../../lib/api';
 import { saveGrantUcMetadataInFirestore } from '../../lib/firestoreService';
@@ -21,6 +27,11 @@ import { ExpenditureBulkImportModal } from './ExpenditureBulkImportModal';
 import { DateInputDDMMYYYY } from '../common/DateInputDDMMYYYY';
 import { formatDateDDMMYYYY } from '../../utils/dateFormat';
 import { downloadExpenditureTemplate } from '../../utils/expenditureBulkExcel';
+import {
+  UC_CATEGORIES,
+  classifyUcCategory,
+  type UcCategoryKey,
+} from '../../utils/ucExcelGenerator';
 import type { GrantMetricsSummary } from '../../utils/dynamicEngine';
 import type {
   AuthUser,
@@ -31,18 +42,72 @@ import type {
   TransactionType,
 } from '../../types/mis';
 
+interface UcBudgetHeadItem {
+  id?: string;
+  name: string;
+  ucCategory: UcCategoryKey;
+  isCustom: boolean;
+}
+
 interface ExpenditureSchema {
   schemaVersion: string;
   generatedAt: string;
   grants: GrantConfig[];
   summary: GrantMetricsSummary;
   budgetHeads: string[];
+  ucBudgetHeads?: UcBudgetHeadItem[];
   projects: { id: string; code: string; name: string }[];
   districts: { id: string; name: string }[];
   villages: { id: string; name: string; districtId: string; districtName: string; talukaName: string }[];
   approvers: { id: string; fullName: string; role: string }[];
   paymentModes: string[];
   workflowStages: string[];
+}
+
+function getUcCategoryLabel(key?: string | null): string {
+  if (!key) return '';
+  const found = UC_CATEGORIES.find((c) => c.key === key);
+  return found ? found.label : key;
+}
+
+function getEntryTypeMeta(type: TransactionType) {
+  if (type === 'FUND_GRANT') {
+    return {
+      shortLabel: 'Grant',
+      badge: 'GRANT',
+      vendorLabel: 'Grant Agency / Donor',
+      vendorPlaceholder: 'e.g. Tata Trusts / CSR Foundation',
+      remarksLabel: 'Remarks / Grant Tranche Details',
+      remarksPlaceholder: 'Sanction letter ref, tranche number, or bank credit note...',
+      submitLabel: 'Submit Grant Entry',
+      draftNotice: 'Grant entry saved as Draft in ledger.',
+      submitNotice: 'Grant entry submitted to finance ledger.',
+    };
+  }
+  if (type === 'INCOME') {
+    return {
+      shortLabel: 'Income',
+      badge: 'INCOME',
+      vendorLabel: 'Income Source / Donor',
+      vendorPlaceholder: 'e.g. Bank Interest / Local Donation',
+      remarksLabel: 'Remarks / Income Details',
+      remarksPlaceholder: 'Interest credit period, donor receipt ref, or income note...',
+      submitLabel: 'Submit Income Entry',
+      draftNotice: 'Income entry saved as Draft in ledger.',
+      submitNotice: 'Income entry submitted to finance ledger.',
+    };
+  }
+  return {
+    shortLabel: 'Expenditure',
+    badge: 'EXPENDITURE',
+    vendorLabel: 'Vendor / Payee',
+    vendorPlaceholder: 'e.g. JalTest Labs',
+    remarksLabel: 'Remarks / Utilization Justification',
+    remarksPlaceholder: 'Invoice reference, milestone justification, or field audit note...',
+    submitLabel: 'Submit Expenditure',
+    draftNotice: 'Expenditure saved as Draft in ledger.',
+    submitNotice: 'Expenditure submitted for finance approval workflow.',
+  };
 }
 
 export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
@@ -61,9 +126,11 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Auto-Default Expenditure Form state
+  // Auto-Default Finance Entry Form state (supports Expenditure, Grant, and Income + UC Budget Head)
   const [expForm, setExpForm] = useState({
+    type: 'EXPENDITURE' as TransactionType,
     grantId: '',
+    ucCategory: 'PROGRAM' as UcCategoryKey,
     budgetHead: '',
     projectId: '',
     villageId: '',
@@ -77,6 +144,12 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
   });
   const [receiptBase64, setReceiptBase64] = useState<string | null>(null);
   const [receiptName, setReceiptName] = useState<string | null>(null);
+
+  // Inline UC Budget Head Creator state
+  const [showNewHeadForm, setShowNewHeadForm] = useState(false);
+  const [newHeadName, setNewHeadName] = useState('');
+  const [newHeadUcCategory, setNewHeadUcCategory] = useState<UcCategoryKey>('PROGRAM');
+  const [savingHead, setSavingHead] = useState(false);
 
   // Grant Master Config form state
   const [grantForm, setGrantForm] = useState({
@@ -107,15 +180,25 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
       setTransactions(fRes.transactions);
       setProjects(pRes.projects);
 
-      if (sRes.grants.length > 0 && !expForm.grantId) {
+      if (sRes.grants.length > 0 && !expForm.grantId && !expForm.projectId) {
         const g0 = sRes.grants[0];
+        const matchedHead = (sRes.ucBudgetHeads ?? []).find(
+          (h) => h.name.toLowerCase() === g0.budgetHead.toLowerCase()
+        );
         setExpForm((prev) => ({
           ...prev,
           grantId: g0.id,
           budgetHead: g0.budgetHead,
+          ucCategory: matchedHead?.ucCategory ?? classifyUcCategory(g0.budgetHead),
           projectId: g0.projectId,
           villageId: g0.villageId ?? '',
           approvedById: sRes.approvers[0]?.id ?? '',
+        }));
+      } else if (pRes.projects[0] && !expForm.projectId) {
+        setExpForm((prev) => ({
+          ...prev,
+          projectId: pRes.projects[0].id,
+          approvedById: prev.approvedById || sRes.approvers[0]?.id || '',
         }));
       }
       if (pRes.projects[0] && !grantForm.projectId) {
@@ -126,7 +209,7 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
     } finally {
       setLoading(false);
     }
-  }, [expForm.grantId, grantForm.projectId, projectFilter]);
+  }, [expForm.grantId, expForm.projectId, grantForm.projectId, projectFilter]);
 
   useEffect(() => {
     loadAll();
@@ -137,15 +220,85 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
     [schema, expForm.grantId]
   );
 
+  const entryTypeMeta = useMemo(() => getEntryTypeMeta(expForm.type), [expForm.type]);
+
   function handleSelectGrant(grantId: string) {
     const g = schema?.grants.find((item) => item.id === grantId);
+    const matchedHead = g
+      ? (schema?.ucBudgetHeads ?? []).find(
+          (h) => h.name.toLowerCase() === g.budgetHead.toLowerCase()
+        )
+      : undefined;
     setExpForm((prev) => ({
       ...prev,
       grantId,
       budgetHead: g ? g.budgetHead : prev.budgetHead,
+      ucCategory: g ? (matchedHead?.ucCategory ?? classifyUcCategory(g.budgetHead)) : prev.ucCategory,
       projectId: g ? g.projectId : prev.projectId,
       villageId: g?.villageId ?? prev.villageId,
     }));
+  }
+
+  function handleBudgetHeadChange(value: string) {
+    const matched = (schema?.ucBudgetHeads ?? []).find(
+      (h) => h.name.toLowerCase() === value.trim().toLowerCase()
+    );
+    setExpForm((prev) => ({
+      ...prev,
+      budgetHead: value,
+      ucCategory: matched ? matched.ucCategory : prev.ucCategory,
+    }));
+  }
+
+  async function handleCreateUcBudgetHead() {
+    const trimmed = newHeadName.trim();
+    if (trimmed.length < 2) {
+      setError('Please enter a Budget Head name (at least 2 characters).');
+      return;
+    }
+    setSavingHead(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const created = await apiFetch<{ id: string; name: string; ucCategory: UcCategoryKey }>(
+        '/api/finance/budget-heads',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: trimmed,
+            ucCategory: newHeadUcCategory,
+          }),
+        }
+      );
+      setExpForm((prev) => ({
+        ...prev,
+        budgetHead: created.name,
+        ucCategory: created.ucCategory,
+      }));
+      setNewHeadName('');
+      setShowNewHeadForm(false);
+      setNotice(
+        `UC Budget Head "${created.name}" created under ${getUcCategoryLabel(created.ucCategory)}.`
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create UC Budget Head');
+    } finally {
+      setSavingHead(false);
+    }
+  }
+
+  async function handleDeleteUcBudgetHead(head: UcBudgetHeadItem) {
+    if (!head.id) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await apiFetch(`/api/finance/budget-heads/${head.id}`, { method: 'DELETE' });
+      setNotice(`Removed custom UC Budget Head "${head.name}".`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to remove UC Budget Head');
+    }
   }
 
   async function handleReceiptPick(e: React.ChangeEvent<HTMLInputElement>) {
@@ -163,8 +316,8 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
   }
 
   async function handleSubmitExpenditure(status: 'DRAFT' | 'SUBMITTED') {
-    if (!expForm.projectId || !expForm.budgetHead || !(Number(expForm.amount) > 0)) {
-      setError('Please select a Grant/Project, Budget Head, and enter a positive Amount.');
+    if (!expForm.projectId || !expForm.budgetHead.trim() || !(Number(expForm.amount) > 0)) {
+      setError('Please select a Project, Budget Head, and enter a positive Amount.');
       return;
     }
     setSaving(true);
@@ -175,6 +328,7 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
         method: 'POST',
         body: JSON.stringify({
           ...expForm,
+          budgetHead: expForm.budgetHead.trim(),
           amount: Number(expForm.amount),
           receiptBase64,
           status,
@@ -189,14 +343,10 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
       }));
       setReceiptBase64(null);
       setReceiptName(null);
-      setNotice(
-        status === 'DRAFT'
-          ? 'Expenditure saved as Draft in ledger.'
-          : 'Expenditure submitted for finance approval workflow.'
-      );
+      setNotice(status === 'DRAFT' ? entryTypeMeta.draftNotice : entryTypeMeta.submitNotice);
       await loadAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to record expenditure');
+      setError(err instanceof Error ? err.message : 'Failed to record finance entry');
     } finally {
       setSaving(false);
     }
@@ -281,7 +431,10 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
   function handleExportExcel() {
     const rows = visibleTransactions.map((item) => ({
       Date: formatDateDDMMYYYY(item.transactionDate),
+      'Entry Type':
+        item.type === 'FUND_GRANT' ? 'GRANT' : item.type === 'INCOME' ? 'INCOME' : 'EXPENDITURE',
       Grant: item.grantName ?? item.vendorOrDonor ?? 'Direct',
+      'UC Budget Head Category': getUcCategoryLabel(item.ucCategory),
       'Budget Head': item.budgetHead ?? item.category,
       'Fund Type': item.fundType ?? 'RESTRICTED',
       Project: item.projectName ?? '',
@@ -310,6 +463,10 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
       })),
       villages: schema?.villages ?? [],
       budgetHeads: schema?.budgetHeads ?? [],
+      ucBudgetHeads: (schema?.ucBudgetHeads ?? []).map((h) => ({
+        name: h.name,
+        ucCategory: h.ucCategory,
+      })),
     }),
     [schema, projects]
   );
@@ -461,15 +618,15 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
       {loading ? (
         <div className="text-sm text-slate-500">Loading Finance &amp; Grants schema...</div>
       ) : subTab === 'entry' ? (
-        /* AUTO-GENERATED EXPENDITURE ENTRY DEFAULT FORM */
+        /* AUTO-GENERATED FINANCE ENTRY DEFAULT FORM (INCOME, GRANT & EXPENDITURE + UC BUDGET HEADS) */
         <div className="rounded-2xl border border-emerald-100 bg-white p-6 shadow-sm space-y-5">
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-emerald-50 pb-4">
             <div>
               <h2 className="text-base font-bold text-emerald-950">
-                Expenditure Entry Default Form (Auto-Generated from Grants Master)
+                Finance Entry Default Form — Income, Grant &amp; Expenditure (Auto-Generated from Grants Master)
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Enter single vouchers below or upload multiple expenditures in bulk using the Excel template.
+                Record Income, Grant receipts, or Expenditure vouchers with UC-aligned Budget Heads, or bulk upload via Excel.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -492,18 +649,92 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
             </div>
           </div>
 
+          {/* Entry Type Selector: Income, Grant, Expenditure */}
+          <div className="space-y-1.5">
+            <span className="block text-xs font-semibold text-slate-700">
+              Entry Type (Income / Grant / Expenditure) *
+            </span>
+            <div
+              role="radiogroup"
+              aria-label="Finance Entry Type"
+              className="grid grid-cols-1 gap-2.5 sm:grid-cols-3"
+            >
+              {(
+                [
+                  {
+                    value: 'INCOME' as TransactionType,
+                    title: 'Income',
+                    subtitle: 'Bank interest, local donation, or other inflow',
+                    icon: Coins,
+                    activeClass: 'border-sky-600 bg-sky-50 text-sky-950 ring-1 ring-sky-600',
+                    iconClass: 'text-sky-700',
+                  },
+                  {
+                    value: 'FUND_GRANT' as TransactionType,
+                    title: 'Grant',
+                    subtitle: 'Donor grant tranche or sanctioned fund receipt',
+                    icon: ArrowDownLeft,
+                    activeClass: 'border-emerald-700 bg-emerald-50 text-emerald-950 ring-1 ring-emerald-700',
+                    iconClass: 'text-emerald-700',
+                  },
+                  {
+                    value: 'EXPENDITURE' as TransactionType,
+                    title: 'Expenditure',
+                    subtitle: 'Program, salary, CAPEX, travel, or admin voucher',
+                    icon: ArrowUpRight,
+                    activeClass: 'border-amber-600 bg-amber-50 text-amber-950 ring-1 ring-amber-600',
+                    iconClass: 'text-amber-700',
+                  },
+                ] as const
+              ).map((opt) => {
+                const Icon = opt.icon;
+                const active = expForm.type === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => setExpForm((prev) => ({ ...prev, type: opt.value }))}
+                    className={`flex items-start gap-2.5 rounded-xl border p-3 text-left transition-all cursor-pointer ${
+                      active
+                        ? opt.activeClass
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-emerald-300 hover:bg-emerald-50/30'
+                    }`}
+                  >
+                    <Icon
+                      className={`mt-0.5 h-4 w-4 shrink-0 ${active ? opt.iconClass : 'text-slate-400'}`}
+                    />
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold leading-tight">{opt.title}</div>
+                      <div className="text-[11px] opacity-80 mt-0.5 leading-snug">{opt.subtitle}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-            <div className="space-y-1 md:col-span-2">
-              <label htmlFor="exp-grant" className="text-xs font-semibold text-slate-700">
-                Grant &amp; Donor *
-              </label>
+            <div className="space-y-1">
+              <div className="flex min-h-[24px] items-center">
+                <label htmlFor="exp-grant" className="text-xs font-semibold text-slate-700">
+                  Grant &amp; Donor {expForm.type === 'INCOME' ? '(Optional)' : '*'}
+                </label>
+              </div>
               <select
                 id="exp-grant"
                 value={expForm.grantId}
                 onChange={(e) => handleSelectGrant(e.target.value)}
                 className="w-full min-h-[44px] rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950"
               >
-                <option value="">Direct / Unmapped Project Expense</option>
+                <option value="">
+                  {expForm.type === 'INCOME'
+                    ? 'General / Unrestricted Income'
+                    : expForm.type === 'FUND_GRANT'
+                    ? 'Direct / General Grant Receipt'
+                    : 'Direct / Unmapped Project Expense'}
+                </option>
                 {(schema?.grants ?? []).map((g) => (
                   <option key={g.id} value={g.id}>
                     {g.name} ({g.donorName} · {g.fundType} · Bal: ₹
@@ -513,26 +744,179 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
               </select>
             </div>
 
+            {/* Dedicated UC Budget Head Column with Create UC Head option */}
             <div className="space-y-1">
-              <label htmlFor="exp-head" className="text-xs font-semibold text-slate-700">
-                Budget Head *
-              </label>
+              <div className="flex min-h-[24px] items-center justify-between gap-2">
+                <label htmlFor="exp-uc-category" className="text-xs font-semibold text-slate-700">
+                  UC Budget Head (As per UC) *
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewHeadUcCategory(expForm.ucCategory);
+                    setShowNewHeadForm((v) => !v);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
+                >
+                  <FolderPlus className="h-3 w-3" />
+                  {showNewHeadForm ? 'Close' : '+ Create UC Head'}
+                </button>
+              </div>
+              <select
+                id="exp-uc-category"
+                value={expForm.ucCategory}
+                onChange={(e) =>
+                  setExpForm({ ...expForm, ucCategory: e.target.value as UcCategoryKey })
+                }
+                className="w-full min-h-[44px] rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950"
+              >
+                {UC_CATEGORIES.map((cat) => (
+                  <option key={cat.key} value={cat.key}>
+                    {cat.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex min-h-[24px] items-center">
+                <label htmlFor="exp-head" className="text-xs font-semibold text-slate-700">
+                  Budget Head / Line Item *
+                </label>
+              </div>
               <input
                 id="exp-head"
                 list="budget-heads-list"
                 required
                 value={expForm.budgetHead}
-                onChange={(e) => setExpForm({ ...expForm, budgetHead: e.target.value })}
+                onChange={(e) => handleBudgetHeadChange(e.target.value)}
                 placeholder="e.g. Civil Works & Pipelines"
                 className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 py-2 text-sm"
               />
-              <datalist id="budget-heads-list">
-                {(schema?.budgetHeads ?? []).map((h) => (
-                  <option key={h} value={h} />
-                ))}
-              </datalist>
             </div>
           </div>
+
+          {/* Inline Create UC-Aligned Budget Head Panel */}
+          {showNewHeadForm && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-bold text-emerald-950 flex items-center gap-1.5">
+                  <FolderPlus className="h-4 w-4 text-emerald-700" />
+                  Create New Budget Head (Mapped to Utilization Certificate Line)
+                </div>
+                <button
+                  type="button"
+                  aria-label="Close create UC budget head panel"
+                  onClick={() => setShowNewHeadForm(false)}
+                  className="rounded-md p-1 text-slate-500 hover:bg-emerald-100 hover:text-emerald-900 cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <div className="space-y-1">
+                  <label htmlFor="new-uc-cat" className="text-[11px] font-semibold text-slate-700">
+                    UC Category *
+                  </label>
+                  <select
+                    id="new-uc-cat"
+                    value={newHeadUcCategory}
+                    onChange={(e) => setNewHeadUcCategory(e.target.value as UcCategoryKey)}
+                    className="w-full min-h-[40px] rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs text-emerald-950"
+                  >
+                    {UC_CATEGORIES.map((cat) => (
+                      <option key={cat.key} value={cat.key}>
+                        {cat.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="new-uc-head-name" className="text-[11px] font-semibold text-slate-700">
+                    New Budget Head Name *
+                  </label>
+                  <input
+                    id="new-uc-head-name"
+                    value={newHeadName}
+                    onChange={(e) => setNewHeadName(e.target.value)}
+                    placeholder="e.g. Solar Pump Civil Works"
+                    className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                  />
+                </div>
+
+                <div className="flex items-end gap-2">
+                  <button
+                    type="button"
+                    disabled={savingHead}
+                    onClick={() => void handleCreateUcBudgetHead()}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    {savingHead ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="h-3.5 w-3.5" />
+                    )}
+                    Save UC Head
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowNewHeadForm(false)}
+                    className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+
+              {(schema?.ucBudgetHeads ?? []).some((h) => h.isCustom) && (
+                <div className="pt-2 border-t border-emerald-200/70 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-emerald-900">
+                    Saved Custom UC Budget Heads (click to apply):
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(schema?.ucBudgetHeads ?? [])
+                      .filter((h) => h.isCustom)
+                      .map((h) => (
+                        <div
+                          key={h.id ?? h.name}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-2.5 py-1 text-[11px]"
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpForm((prev) => ({
+                                ...prev,
+                                budgetHead: h.name,
+                                ucCategory: h.ucCategory,
+                              }))
+                            }
+                            className="font-semibold text-emerald-950 hover:text-emerald-700 cursor-pointer"
+                          >
+                            {h.name}
+                          </button>
+                          <span className="text-slate-400">·</span>
+                          <span className="text-emerald-700 font-medium">
+                            {UC_CATEGORIES.find((c) => c.key === h.ucCategory)?.code ?? h.ucCategory}
+                          </span>
+                          {h.id && (
+                            <button
+                              type="button"
+                              aria-label={`Delete custom UC budget head ${h.name}`}
+                              onClick={() => void handleDeleteUcBudgetHead(h)}
+                              className="text-slate-400 hover:text-red-600 cursor-pointer"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Live Selected Grant Utilization Bar */}
           {selectedGrant && (
@@ -671,11 +1055,11 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
 
             <div className="space-y-1">
               <label htmlFor="exp-vendor" className="text-xs font-semibold text-slate-700">
-                Vendor / Payee
+                {entryTypeMeta.vendorLabel}
               </label>
               <input
                 id="exp-vendor"
-                placeholder="e.g. JalTest Labs"
+                placeholder={entryTypeMeta.vendorPlaceholder}
                 value={expForm.vendorOrDonor}
                 onChange={(e) => setExpForm({ ...expForm, vendorOrDonor: e.target.value })}
                 className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 py-2 text-sm"
@@ -705,11 +1089,11 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
           <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
             <div className="md:col-span-2 space-y-1">
               <label htmlFor="exp-remarks" className="text-xs font-semibold text-slate-700">
-                Remarks / Utilization Justification
+                {entryTypeMeta.remarksLabel}
               </label>
               <input
                 id="exp-remarks"
-                placeholder="Invoice reference, milestone justification, or field audit note..."
+                placeholder={entryTypeMeta.remarksPlaceholder}
                 value={expForm.remarks}
                 onChange={(e) => setExpForm({ ...expForm, remarks: e.target.value })}
                 className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 py-2 text-sm"
@@ -750,7 +1134,7 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
               className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-emerald-700 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors"
             >
               {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
-              Submit Expenditure
+              {entryTypeMeta.submitLabel}
             </button>
           </div>
         </div>
@@ -781,6 +1165,7 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
               />
               <input
                 required
+                list="budget-heads-list"
                 placeholder="Budget Head *"
                 value={grantForm.budgetHead}
                 onChange={(e) => setGrantForm({ ...grantForm, budgetHead: e.target.value })}
@@ -980,12 +1365,34 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
                       </div>
                     </td>
                     <td className="px-4 py-3 text-xs">
-                      <div className="font-semibold text-emerald-950">
-                        {tx.grantName || tx.vendorOrDonor || tx.type.replaceAll('_', ' ')}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                            tx.type === 'INCOME'
+                              ? 'bg-sky-100 text-sky-800'
+                              : tx.type === 'FUND_GRANT'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-amber-100 text-amber-900'
+                          }`}
+                        >
+                          {tx.type === 'FUND_GRANT'
+                            ? 'GRANT'
+                            : tx.type === 'INCOME'
+                            ? 'INCOME'
+                            : 'EXPENDITURE'}
+                        </span>
+                        <span className="font-semibold text-emerald-950">
+                          {tx.grantName || tx.vendorOrDonor || tx.type.replaceAll('_', ' ')}
+                        </span>
                       </div>
-                      <div className="text-slate-500">
+                      <div className="text-slate-500 mt-0.5">
                         {tx.budgetHead || tx.category} · {tx.fundType || 'RESTRICTED'}
                       </div>
+                      {tx.ucCategory && (
+                        <div className="text-[11px] font-medium text-emerald-700 mt-0.5">
+                          UC: {getUcCategoryLabel(tx.ucCategory)}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-xs text-slate-700">
                       <div>{tx.projectName}</div>
@@ -1042,6 +1449,14 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
           </div>
         </div>
       )}
+
+      <datalist id="budget-heads-list">
+        {(schema?.ucBudgetHeads ?? []).map((h) => (
+          <option key={h.name} value={h.name}>
+            {getUcCategoryLabel(h.ucCategory)}
+          </option>
+        ))}
+      </datalist>
 
       <UcPreviewModal
         open={ucModalOpen}

@@ -15,6 +15,7 @@ import { useI18n } from '../../lib/i18n';
 import {
   computeUcWorkbookModel,
   downloadUcExcelWorkbook,
+  type UcCategoryKey,
   type UcReconciliationInput,
 } from '../../utils/ucExcelGenerator';
 import type { AuthUser, FinancialTransaction, GrantConfig } from '../../types/mis';
@@ -90,6 +91,7 @@ export const UcPreviewModal: React.FC<UcPreviewModalProps> = ({
           transactionDate: tx.transactionDate,
           category: tx.category,
           budgetHead: tx.budgetHead,
+          ucCategory: (tx.ucCategory as UcCategoryKey | null) ?? null,
           status: tx.status,
         })),
     [grantTransactions]

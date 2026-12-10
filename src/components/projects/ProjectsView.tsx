@@ -51,7 +51,7 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [bulkModalKind, setBulkModalKind] = useState<MasterSheetKind | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<{
-    type: 'project' | 'activity';
+    type: 'project' | 'activity' | 'target';
     id: string;
     label: string;
   } | null>(null);
@@ -280,7 +280,9 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
       const endpoint =
         confirmDelete.type === 'project'
           ? `/api/projects/${encodeURIComponent(confirmDelete.id)}`
-          : `/api/activities/${encodeURIComponent(confirmDelete.id)}`;
+          : confirmDelete.type === 'activity'
+            ? `/api/activities/${encodeURIComponent(confirmDelete.id)}`
+            : `/api/targets/${encodeURIComponent(confirmDelete.id)}`;
 
       await apiFetch(endpoint, { method: 'DELETE' });
 
@@ -292,11 +294,17 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
           setTgtForm((prev) => ({ ...prev, projectId: '', activityId: '' }));
         }
         setSuccessMsg(`Project "${confirmDelete.label}" deleted successfully.`);
-      } else {
+      } else if (confirmDelete.type === 'activity') {
         if (tgtForm.activityId === confirmDelete.id) {
           setTgtForm((prev) => ({ ...prev, activityId: '' }));
         }
         setSuccessMsg(`Activity "${confirmDelete.label}" deleted successfully.`);
+      } else {
+        if (editingTarget?.id === confirmDelete.id) {
+          setEditingTarget(null);
+        }
+        window.dispatchEvent(new Event('impactmis:flush-cloud-backup'));
+        setSuccessMsg(`Indicator target "${confirmDelete.label}" deleted successfully.`);
       }
 
       setConfirmDelete(null);
@@ -987,30 +995,47 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                       </td>
                       {canEdit && (
                         <td className="px-4 py-3 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            aria-label={`Edit target ${t.title}`}
-                            onClick={() =>
-                              setEditingTarget({
-                                id: t.id,
-                                projectId: t.projectId,
-                                activityId: t.activityId ?? '',
-                                villageId: t.villageId ?? '',
-                                geoLevel: t.geoLevel ?? 'VILLAGE',
-                                level: t.level,
-                                title: t.title,
-                                unit: t.unit,
-                                targetQuantity: String(t.targetQuantity),
-                                targetBeneficiaries: String(t.targetBeneficiaries),
-                                periodStart: t.periodStart,
-                                periodEnd: t.periodEnd,
-                              })
-                            }
-                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors"
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                            Edit
-                          </button>
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              aria-label={`Edit target ${t.title}`}
+                              onClick={() =>
+                                setEditingTarget({
+                                  id: t.id,
+                                  projectId: t.projectId,
+                                  activityId: t.activityId ?? '',
+                                  villageId: t.villageId ?? '',
+                                  geoLevel: t.geoLevel ?? 'VILLAGE',
+                                  level: t.level,
+                                  title: t.title,
+                                  unit: t.unit,
+                                  targetQuantity: String(t.targetQuantity),
+                                  targetBeneficiaries: String(t.targetBeneficiaries),
+                                  periodStart: t.periodStart,
+                                  periodEnd: t.periodEnd,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Delete target ${t.title}`}
+                              onClick={() =>
+                                setConfirmDelete({
+                                  type: 'target',
+                                  id: t.id,
+                                  label: t.title,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Delete
+                            </button>
+                          </div>
                         </td>
                       )}
                     </tr>
@@ -1590,7 +1615,13 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
               <div className="space-y-1">
                 <h2 id="delete-confirm-title" className="text-base font-bold text-emerald-950">
-                  Delete {confirmDelete.type === 'project' ? 'Project' : 'Project Activity'}?
+                  Delete{' '}
+                  {confirmDelete.type === 'project'
+                    ? 'Project'
+                    : confirmDelete.type === 'activity'
+                      ? 'Project Activity'
+                      : 'Indicator Target'}
+                  ?
                 </h2>
                 <p className="text-sm text-slate-600">
                   Are you sure you want to permanently delete{' '}
@@ -1600,6 +1631,11 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                   <p className="text-xs text-red-700 bg-red-50 border border-red-100 rounded-lg p-2.5 mt-2">
                     Deleting this project will also permanently remove its linked activities,
                     targets, forms, field submissions, and project finance entries.
+                  </p>
+                ) : confirmDelete.type === 'target' ? (
+                  <p className="text-xs text-red-700 bg-red-50 border border-red-100 rounded-lg p-2.5 mt-2">
+                    Deleting this indicator target will also remove any daily field activity entries
+                    logged specifically against this indicator.
                   </p>
                 ) : (
                   <p className="text-xs text-slate-500 mt-1">
