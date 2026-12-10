@@ -33,6 +33,7 @@ import {
   Search,
   Table2,
   TrendingUp,
+  Upload,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
 import { auth } from '../../lib/firebase';
@@ -44,6 +45,10 @@ import {
 } from '../../lib/firestoreService';
 import { useI18n } from '../../lib/i18n';
 import { buildSafeCsv } from '../../utils/dynamicEngine';
+import {
+  BulkExcelUploadModal,
+  downloadCustomFormExcelTemplate,
+} from '../forms/BulkExcelUploadModal';
 import type { AuthUser, FormSubmission, FormTemplate, Project } from '../../types/mis';
 import type { AppRoute } from '../layout/Sidebar';
 
@@ -106,6 +111,7 @@ export const CustomFormReportsPanel: React.FC<{
   const [projects, setProjects] = useState<Project[]>([]);
   const [firebaseUid, setFirebaseUid] = useState<string | null>(() => auth.currentUser?.uid ?? null);
   const [loading, setLoading] = useState(true);
+  const [bulkUploadOpen, setBulkUploadOpen] = useState(false);
 
   // Live Filters
   const [projectFilter, setProjectFilter] = useState('ALL');
@@ -611,6 +617,29 @@ export const CustomFormReportsPanel: React.FC<{
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              const target =
+                activeForm ??
+                allForms.find((f) => f.id === formFilter) ??
+                allForms[0] ??
+                null;
+              downloadCustomFormExcelTemplate(target);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 transition-colors cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5 text-emerald-700" />
+            {t('forms.downloadTemplate', 'Download Template')} (.xlsx)
+          </button>
+          <button
+            type="button"
+            onClick={() => setBulkUploadOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-800 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-900 transition-colors cursor-pointer"
+          >
+            <Upload className="h-3.5 w-3.5 text-emerald-300" />
+            {t('forms.uploadExcel', 'Upload Excel')}
+          </button>
           <button
             type="button"
             onClick={() =>
@@ -1335,6 +1364,25 @@ export const CustomFormReportsPanel: React.FC<{
             )}
           </div>
         )
+      )}
+
+      {bulkUploadOpen && (
+        <BulkExcelUploadModal
+          key={selectedFormId || formFilter || 'reports-upload'}
+          open={bulkUploadOpen}
+          onClose={() => setBulkUploadOpen(false)}
+          user={user}
+          forms={apiForms}
+          projects={projects}
+          initialFormId={
+            selectedFormId ?? (formFilter !== 'ALL' ? formFilter : apiForms[0]?.id)
+          }
+          existingSubmissions={fsSubs}
+          onCompleted={() => {
+            window.dispatchEvent(new Event('impactmis:submissions-updated'));
+          }}
+          onNavigateToDashboard={onNavigate ? () => onNavigate('dashboard') : undefined}
+        />
       )}
     </div>
   );

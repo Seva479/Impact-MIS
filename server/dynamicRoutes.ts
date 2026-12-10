@@ -1008,6 +1008,217 @@ export function registerDynamicModuleRoutes(
     res.status(201).json({ id, receiptUrl });
   });
 
+  apiRouter.post('/finance/expenditures/bulk-import', requireFinanceAccess, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId!;
+    const rawRows = req.body?.rows;
+
+    if (!Array.isArray(rawRows) || rawRows.length === 0) {
+      res.status(400).json({ error: 'At least one expenditure row is required for bulk upload.' });
+      return;
+    }
+    if (rawRows.length > 1000) {
+      res.status(400).json({ error: 'Maximum 1,000 expenditure rows can be uploaded at once.' });
+      return;
+    }
+
+    const orgProjects = db
+      .prepare(`SELECT id, code, name FROM projects WHERE organization_id = ?`)
+      .all(orgId) as { id: string; code: string; name: string }[];
+    const orgGrants = db
+      .prepare(
+        `SELECT id, name, budget_head, fund_type, project_id, district_id, village_id
+         FROM grants WHERE organization_id = ?`
+      )
+      .all(orgId) as {
+      id: string;
+      name: string;
+      budget_head: string;
+      fund_type: string;
+      project_id: string;
+      district_id: string | null;
+      village_id: string | null;
+    }[];
+    const orgVillages = db
+      .prepare(`SELECT id, name, district_id FROM villages WHERE organization_id = ?`)
+      .all(orgId) as { id: string; name: string; district_id: string }[];
+
+    const projectByCode = new Map(orgProjects.map((p) => [p.code.trim().toLowerCase(), p]));
+    const projectByName = new Map(orgProjects.map((p) => [p.name.trim().toLowerCase(), p]));
+    const projectById = new Map(orgProjects.map((p) => [p.id, p]));
+    const grantByName = new Map(orgGrants.map((g) => [g.name.trim().toLowerCase(), g]));
+    const villageByName = new Map(orgVillages.map((v) => [v.name.trim().toLowerCase(), v]));
+
+    const allowedModes = new Set(['NEFT_RTGS', 'PFMS', 'UPI', 'CHEQUE', 'CASH']);
+    const allowedStatuses = new Set(['DRAFT', 'SUBMITTED', 'APPROVED', 'PAID']);
+
+    const insertStmt = db.prepare(
+      `INSERT INTO financial_transactions (
+         id, organization_id, project_id, activity_id, grant_id, budget_head, fund_type,
+         village_id, district_id, payment_mode, receipt_url, approved_by_id,
+         type, category, amount, currency, transaction_date, voucher_number, vendor_or_donor, description, recorded_by_id, status
+       ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, 'EXPENDITURE', ?, ?, 'INR', ?, ?, ?, ?, ?, ?)`
+    );
+
+    const errors: { rowNumber: number; message: string }[] = [];
+    let importedCount = 0;
+    let totalAmount = 0;
+    const now = new Date().toISOString();
+
+    db.exec('BEGIN');
+    try {
+      for (let i = 0; i < rawRows.length; i++) {
+        const r = (rawRows[i] ?? {}) as Record<string, unknown>;
+        const rowNumber =
+          typeof r.rowNumber === 'number' && Number.isInteger(r.rowNumber) ? r.rowNumber : i + 2;
+
+        const projectRef = String(r.projectCodeOrName ?? r.projectCode ?? r.projectName ?? '')
+          .trim()
+          .slice(0, 160);
+        const grantRef = String(r.grantName ?? '').trim().slice(0, 180);
+        const rawBudgetHead = String(r.budgetHead ?? '').trim().slice(0, 160);
+        const villageRef = String(r.villageName ?? '').trim().slice(0, 120);
+        const voucherNumber = String(r.voucherNumber ?? '').trim().slice(0, 80) || null;
+        const transactionDate = String(r.transactionDate ?? '').trim();
+        const amount = Number(r.amount);
+        const rawMode = String(r.paymentMode ?? 'NEFT_RTGS').trim().toUpperCase();
+        const paymentMode = allowedModes.has(rawMode) ? rawMode : 'NEFT_RTGS';
+        const vendorOrDonor = String(r.vendorOrDonor ?? '').trim().slice(0, 180) || null;
+        const rawStatus = String(r.status ?? 'SUBMITTED').trim().toUpperCase();
+        const status = allowedStatuses.has(rawStatus) ? rawStatus : 'SUBMITTED';
+        const description = String(r.remarks ?? r.description ?? '').trim().slice(0, 500) || null;
+
+        if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000_000_000) {
+          errors.push({ rowNumber, message: 'Amount must be a positive number.' });
+          continue;
+        }
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(transactionDate)) {
+          errors.push({ rowNumber, message: 'Transaction date must be a valid date.' });
+          continue;
+        }
+
+        // Match optional grant strictly within caller's organization
+        let matchedGrant: (typeof orgGrants)[number] | undefined;
+        if (grantRef) {
+          const gKey = grantRef.toLowerCase();
+          matchedGrant =
+            grantByName.get(gKey) ??
+            orgGrants.find((g) => g.name.toLowerCase().includes(gKey));
+          if (!matchedGrant) {
+            errors.push({
+              rowNumber,
+              message: `Grant "${grantRef}" not found in your organization.`,
+            });
+            continue;
+          }
+        }
+
+        // Match project strictly within caller's organization (or derive from matched grant)
+        let matchedProject: (typeof orgProjects)[number] | undefined;
+        if (projectRef) {
+          const pKey = projectRef.toLowerCase();
+          matchedProject =
+            projectByCode.get(pKey) ??
+            projectByName.get(pKey) ??
+            orgProjects.find(
+              (p) =>
+                p.code.toLowerCase() === pKey ||
+                p.name.toLowerCase().includes(pKey) ||
+                `${p.code} — ${p.name}`.toLowerCase() === pKey
+            );
+        }
+        if (!matchedProject && matchedGrant) {
+          matchedProject = projectById.get(matchedGrant.project_id);
+        }
+        if (!matchedProject) {
+          errors.push({
+            rowNumber,
+            message: projectRef
+              ? `Project "${projectRef}" not found. Check Reference_Lists sheet for exact Project Code.`
+              : 'Project Code or Name is required.',
+          });
+          continue;
+        }
+
+        const budgetHead = rawBudgetHead || matchedGrant?.budget_head || '';
+        if (!budgetHead) {
+          errors.push({ rowNumber, message: 'Budget Head is required.' });
+          continue;
+        }
+
+        const fundType: FundType =
+          matchedGrant?.fund_type === 'UNRESTRICTED' ? 'UNRESTRICTED' : 'RESTRICTED';
+        let resolvedDistrictId: string | null = matchedGrant?.district_id ?? null;
+        let validVillageId: string | null = matchedGrant?.village_id ?? null;
+
+        if (villageRef) {
+          const vKey = villageRef.toLowerCase();
+          const vRow =
+            villageByName.get(vKey) ??
+            orgVillages.find((v) => v.name.toLowerCase().includes(vKey));
+          if (vRow) {
+            validVillageId = vRow.id;
+            resolvedDistrictId = vRow.district_id;
+          }
+        }
+
+        const approverId = status === 'APPROVED' || status === 'PAID' ? user.id : null;
+        const roundedAmt = Math.round(amount * 100) / 100;
+
+        insertStmt.run(
+          uid('fin'),
+          orgId,
+          matchedProject.id,
+          matchedGrant?.id ?? null,
+          budgetHead,
+          fundType,
+          validVillageId,
+          resolvedDistrictId,
+          paymentMode,
+          approverId,
+          budgetHead,
+          roundedAmt,
+          transactionDate,
+          voucherNumber,
+          vendorOrDonor,
+          description,
+          user.id,
+          status
+        );
+
+        importedCount++;
+        totalAmount += roundedAmt;
+      }
+
+      if (importedCount > 0) {
+        db.prepare(
+          `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+           VALUES (?, ?, ?, 'EXPENDITURE_BULK_IMPORTED', 'FinancialTransaction', ?, ?, ?)`
+        ).run(
+          uid('aud'),
+          orgId,
+          user.id,
+          orgId,
+          JSON.stringify({ importedCount, skippedCount: errors.length, totalAmount }),
+          now
+        );
+      }
+
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    res.status(201).json({
+      ok: true,
+      importedCount,
+      skippedCount: errors.length,
+      totalAmount: Math.round(totalAmount * 100) / 100,
+      errors,
+    });
+  });
+
   apiRouter.patch('/finance/:id/workflow', requireFinanceAccess, (req: AuthedRequest, res) => {
     const user = req.authUser!;
     const orgId = user.organizationId!;

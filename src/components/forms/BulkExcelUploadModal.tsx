@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
   AlertTriangle,
@@ -58,6 +58,62 @@ function slugFieldKey(header: string, idx: number): string {
   return k || `col_${idx + 1}`;
 }
 
+export function downloadCustomFormExcelTemplate(
+  form?: {
+    title: string;
+    fields: {
+      fieldKey: string;
+      label: string;
+      fieldType: string;
+      optionsJson?: string[] | string | null;
+    }[];
+  } | null
+): void {
+  const headers =
+    form && form.fields.length > 0
+      ? form.fields.map((f) => f.label)
+      : ['Beneficiary Name', 'Village', 'Beneficiaries Reached', 'Activity Date', 'Category'];
+
+  const sampleRow: Record<string, string | number> = {};
+  if (form && form.fields.length > 0) {
+    for (const f of form.fields) {
+      if (f.fieldType === 'NUMBER' || f.fieldType === 'DECIMAL') sampleRow[f.label] = 25;
+      else if (f.fieldType === 'DATE') sampleRow[f.label] = formatDateDDMMYYYY(new Date());
+      else if (f.fieldType === 'CHECKBOX') sampleRow[f.label] = 'Yes';
+      else if (f.optionsJson) {
+        const opts = Array.isArray(f.optionsJson)
+          ? f.optionsJson
+          : (() => {
+              try {
+                return JSON.parse(String(f.optionsJson)) as string[];
+              } catch {
+                return [];
+              }
+            })();
+        sampleRow[f.label] = opts[0] ?? 'Option 1';
+      } else {
+        sampleRow[f.label] = `Sample ${f.label}`;
+      }
+    }
+  } else {
+    sampleRow['Beneficiary Name'] = 'Sunita Patil';
+    sampleRow['Village'] = 'Velhe';
+    sampleRow['Beneficiaries Reached'] = 45;
+    sampleRow['Activity Date'] = formatDateDDMMYYYY(new Date());
+    sampleRow['Category'] = 'Training';
+  }
+
+  const ws = XLSX.utils.json_to_sheet([sampleRow], { header: headers });
+  ws['!cols'] = headers.map((h) => ({ wch: Math.max(18, Math.min(34, h.length + 6)) }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Template');
+  const safeName = (form?.title || 'custom-form')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  XLSX.writeFile(wb, `${safeName || 'custom-form'}-upload-template.xlsx`);
+}
+
 export const BulkExcelUploadModal: React.FC<{
   open: boolean;
   onClose: () => void;
@@ -103,6 +159,22 @@ export const BulkExcelUploadModal: React.FC<{
     overwritten: number;
     formTitle: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    if (initialFormId && forms.some((f) => f.id === initialFormId)) {
+      setMode('existing');
+      setSelectedFormId(initialFormId);
+    } else if (forms.length > 0 && !selectedFormId) {
+      setMode('existing');
+      setSelectedFormId(forms[0].id);
+    } else if (forms.length === 0) {
+      setMode('create');
+    }
+    if (!selectedProjectId && projects[0]?.id) {
+      setSelectedProjectId(projects[0].id);
+    }
+  }, [open, initialFormId, forms, projects, selectedFormId, selectedProjectId]);
 
   const selectedForm = useMemo(
     () => forms.find((f) => f.id === selectedFormId) ?? forms[0] ?? null,
@@ -151,47 +223,7 @@ export const BulkExcelUploadModal: React.FC<{
   }
 
   function handleDownloadTemplate() {
-    const form = selectedForm;
-    const headers =
-      form && form.fields.length > 0
-        ? form.fields.map((f) => f.label)
-        : ['Beneficiary Name', 'Village', 'Beneficiaries Reached', 'Activity Date', 'Category'];
-    const sampleRow: Record<string, string | number> = {};
-    if (form && form.fields.length > 0) {
-      for (const f of form.fields) {
-        if (f.fieldType === 'NUMBER' || f.fieldType === 'DECIMAL') sampleRow[f.label] = 25;
-        else if (f.fieldType === 'DATE') sampleRow[f.label] = formatDateDDMMYYYY(new Date());
-        else if (f.fieldType === 'CHECKBOX') sampleRow[f.label] = 'Yes';
-        else if (f.optionsJson) {
-          const opts = Array.isArray(f.optionsJson)
-            ? f.optionsJson
-            : (() => {
-                try {
-                  return JSON.parse(String(f.optionsJson)) as string[];
-                } catch {
-                  return [];
-                }
-              })();
-          sampleRow[f.label] = opts[0] ?? 'Option 1';
-        } else {
-          sampleRow[f.label] = `Sample ${f.label}`;
-        }
-      }
-    } else {
-      sampleRow['Beneficiary Name'] = 'Sunita Patil';
-      sampleRow['Village'] = 'Velhe';
-      sampleRow['Beneficiaries Reached'] = 45;
-      sampleRow['Activity Date'] = formatDateDDMMYYYY(new Date());
-      sampleRow['Category'] = 'Training';
-    }
-
-    const ws = XLSX.utils.json_to_sheet([sampleRow], { header: headers });
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Template');
-    const safeName = (form?.title || 'custom-form')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-');
-    XLSX.writeFile(wb, `${safeName}-upload-template.xlsx`);
+    downloadCustomFormExcelTemplate(selectedForm);
   }
 
   async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
@@ -519,7 +551,7 @@ export const BulkExcelUploadModal: React.FC<{
       role="dialog"
       aria-modal="true"
       aria-labelledby="bulk-excel-upload-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-emerald-950/60 backdrop-blur-xs p-4"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-emerald-950/60 backdrop-blur-xs p-4"
     >
       <div className="w-full max-w-4xl max-h-[92vh] overflow-y-auto rounded-2xl border border-emerald-100 bg-white p-6 shadow-2xl space-y-5">
         {/* Header */}

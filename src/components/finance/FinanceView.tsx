@@ -17,8 +17,10 @@ import { apiFetch, fileToBase64 } from '../../lib/api';
 import { saveGrantUcMetadataInFirestore } from '../../lib/firestoreService';
 import { useI18n } from '../../lib/i18n';
 import { UcPreviewModal } from './UcPreviewModal';
+import { ExpenditureBulkImportModal } from './ExpenditureBulkImportModal';
 import { DateInputDDMMYYYY } from '../common/DateInputDDMMYYYY';
 import { formatDateDDMMYYYY } from '../../utils/dateFormat';
+import { downloadExpenditureTemplate } from '../../utils/expenditureBulkExcel';
 import type { GrantMetricsSummary } from '../../utils/dynamicEngine';
 import type {
   AuthUser,
@@ -47,6 +49,7 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const { t } = useI18n();
   const [subTab, setSubTab] = useState<'entry' | 'grants' | 'ledger'>('entry');
   const [ucModalOpen, setUcModalOpen] = useState(false);
+  const [expBulkModalOpen, setExpBulkModalOpen] = useState(false);
   const [schema, setSchema] = useState<ExpenditureSchema | null>(null);
   const [transactions, setTransactions] = useState<FinancialTransaction[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -297,6 +300,20 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
 
   const summary = schema?.summary;
 
+  const expenditureTemplateContext = useMemo(
+    () => ({
+      projects: schema?.projects ?? projects.map((p) => ({ code: p.code, name: p.name })),
+      grants: (schema?.grants ?? []).map((g) => ({
+        name: g.name,
+        donorName: g.donorName,
+        budgetHead: g.budgetHead,
+      })),
+      villages: schema?.villages ?? [],
+      budgetHeads: schema?.budgetHeads ?? [],
+    }),
+    [schema, projects]
+  );
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -446,14 +463,33 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
       ) : subTab === 'entry' ? (
         /* AUTO-GENERATED EXPENDITURE ENTRY DEFAULT FORM */
         <div className="rounded-2xl border border-emerald-100 bg-white p-6 shadow-sm space-y-5">
-          <div className="border-b border-emerald-50 pb-3">
-            <h2 className="text-base font-bold text-emerald-950">
-              Expenditure Entry Default Form (Auto-Generated from Grants Master)
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Changes made in Grant Master Config immediately update Grants, Budget Heads, and
-              Project/Village allocations here.
-            </p>
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-emerald-50 pb-4">
+            <div>
+              <h2 className="text-base font-bold text-emerald-950">
+                Expenditure Entry Default Form (Auto-Generated from Grants Master)
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Enter single vouchers below or upload multiple expenditures in bulk using the Excel template.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => downloadExpenditureTemplate(expenditureTemplateContext)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 whitespace-nowrap transition-colors cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5 text-emerald-700" />
+                Download Excel Template (.xlsx)
+              </button>
+              <button
+                type="button"
+                onClick={() => setExpBulkModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-800 whitespace-nowrap transition-colors cursor-pointer"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Upload Excel Data
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
@@ -1014,6 +1050,16 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
         grants={schema?.grants ?? []}
         transactions={transactions}
         initialGrantId={expForm.grantId || undefined}
+      />
+
+      <ExpenditureBulkImportModal
+        open={expBulkModalOpen}
+        context={expenditureTemplateContext}
+        onClose={() => setExpBulkModalOpen(false)}
+        onImported={(summaryMessage) => {
+          setNotice(summaryMessage);
+          void loadAll();
+        }}
       />
     </div>
   );
