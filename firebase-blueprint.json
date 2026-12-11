@@ -105,7 +105,7 @@
         "grantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "category": { "type": "string", "maxLength": 120 },
-        "ucCategory": { "type": "string", "enum": ["SALARY_PROGRAM", "SALARY_ADMIN", "CAPEX", "TRAVEL", "PROGRAM", "ADMIN"] },
+        "ucCategory": { "type": "string", "enum": ["SALARY_PROGRAM", "SALARY_ADMIN", "TDS_DEDUCTION", "CAPEX", "TRAVEL", "PROGRAM", "ADMIN"] },
         "amount": { "type": "number" },
         "transactionDate": { "type": "string", "maxLength": 30 },
         "voucherNumber": { "type": "string", "maxLength": 80 },

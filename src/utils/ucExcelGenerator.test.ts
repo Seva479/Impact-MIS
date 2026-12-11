@@ -169,13 +169,46 @@ describe('UC (Utilization Certificate) 6-Sheet Excel Generator', () => {
     assert.match(model.financeChecks.nextTrancheEligibility, /Eligible/i);
   });
 
-  it('classifies budget heads and formats UC filename safely', () => {
+  it('classifies budget heads including 1c. TDS Deduction and formats UC filename safely', () => {
     assert.equal(classifyUcCategory('Admin Staff Payroll'), 'SALARY_ADMIN');
     assert.equal(classifyUcCategory('Field Coordinator Salaries'), 'SALARY_PROGRAM');
+    assert.equal(classifyUcCategory('TDS Deduction on Consultancy'), 'TDS_DEDUCTION');
+    assert.equal(classifyUcCategory('Section 194J Tax Deducted'), 'TDS_DEDUCTION');
     assert.equal(classifyUcCategory('Solar Pump Equipment'), 'CAPEX');
     assert.equal(classifyUcCategory('Field Visit Travel & Lodging'), 'TRAVEL');
     assert.equal(classifyUcCategory('Office Rent & Utilities'), 'ADMIN');
     assert.equal(classifyUcCategory('SHG Training Workshop'), 'PROGRAM');
+
+    const model = computeUcWorkbookModel({
+      ngoName: 'Sarathi Sanstha',
+      grantId: 'g_tds',
+      grantCode: 'SAR-TDS',
+      grantTitle: 'TDS Check Grant',
+      donorName: 'Donor',
+      theme: 'WASH',
+      periodStart: '2026-01-01',
+      periodEnd: '2026-12-31',
+      sanctionedAmount: 100000,
+      expenses: [
+        { id: 'tds1', amount: 5000, transactionDate: '2026-04-10', ucCategory: 'TDS_DEDUCTION' },
+      ],
+      reconciliation: {
+        openingBalance: 0,
+        fundsReceived: 100000,
+        interestEarned: 0,
+        cashInHand: 0,
+        cashAtBank: 95000,
+        fixedDeposits: 0,
+        advances: 0,
+        othersPayables: 0,
+      },
+      asOfDate: '2026-06-01',
+    });
+    const tdsRow = model.summaryRows.find((r) => r.key === 'TDS_DEDUCTION');
+    assert.ok(tdsRow);
+    assert.equal(tdsRow.label, '1c. TDS Deduction');
+    assert.equal(tdsRow.actual, 5000);
+    assert.equal(model.summaryRows[2].key, 'TDS_DEDUCTION');
 
     assert.equal(computeDurationMonths('2026-01-01', '2026-12-31'), 12);
     assert.equal(

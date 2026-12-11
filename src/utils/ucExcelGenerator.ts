@@ -4,6 +4,7 @@ import { formatDateDDMMYYYY } from './dateFormat.ts';
 export type UcCategoryKey =
   | 'SALARY_PROGRAM'
   | 'SALARY_ADMIN'
+  | 'TDS_DEDUCTION'
   | 'CAPEX'
   | 'TRAVEL'
   | 'PROGRAM'
@@ -28,6 +29,12 @@ export const UC_CATEGORIES: UcCategoryDefinition[] = [
     code: '1b',
     label: '1b. Salaries & Consultancy – Admin staff',
     defaultShare: 0.1,
+  },
+  {
+    key: 'TDS_DEDUCTION',
+    code: '1c',
+    label: '1c. TDS Deduction',
+    defaultShare: 0,
   },
   {
     key: 'CAPEX',
@@ -168,6 +175,9 @@ export function classifyUcCategory(
     return explicit;
   }
   const s = (text || '').toLowerCase();
+  if (/\btds\b|tax\s*deduct|withholding\s*tax|section\s*194/i.test(s)) {
+    return 'TDS_DEDUCTION';
+  }
   if (/capex|equipment|hardware|laptop|solar|vehicle|asset|infrastructure|pump|civil/i.test(s)) {
     return 'CAPEX';
   }
@@ -280,6 +290,7 @@ export function computeUcWorkbookModel(input: UcWorkbookInput): UcWorkbookModel 
   const totalCategoryBudget: Record<UcCategoryKey, number> = {
     SALARY_PROGRAM: 0,
     SALARY_ADMIN: 0,
+    TDS_DEDUCTION: 0,
     CAPEX: 0,
     TRAVEL: 0,
     PROGRAM: 0,
@@ -314,11 +325,11 @@ export function computeUcWorkbookModel(input: UcWorkbookInput): UcWorkbookModel 
   );
 
   const actualByYear: Record<number, Record<UcCategoryKey, number>> = {
-    1: { SALARY_PROGRAM: 0, SALARY_ADMIN: 0, CAPEX: 0, TRAVEL: 0, PROGRAM: 0, ADMIN: 0 },
-    2: { SALARY_PROGRAM: 0, SALARY_ADMIN: 0, CAPEX: 0, TRAVEL: 0, PROGRAM: 0, ADMIN: 0 },
-    3: { SALARY_PROGRAM: 0, SALARY_ADMIN: 0, CAPEX: 0, TRAVEL: 0, PROGRAM: 0, ADMIN: 0 },
-    4: { SALARY_PROGRAM: 0, SALARY_ADMIN: 0, CAPEX: 0, TRAVEL: 0, PROGRAM: 0, ADMIN: 0 },
-    5: { SALARY_PROGRAM: 0, SALARY_ADMIN: 0, CAPEX: 0, TRAVEL: 0, PROGRAM: 0, ADMIN: 0 },
+    1: { SALARY_PROGRAM: 0, SALARY_ADMIN: 0, TDS_DEDUCTION: 0, CAPEX: 0, TRAVEL: 0, PROGRAM: 0, ADMIN: 0 },
+    2: { SALARY_PROGRAM: 0, SALARY_ADMIN: 0, TDS_DEDUCTION: 0, CAPEX: 0, TRAVEL: 0, PROGRAM: 0, ADMIN: 0 },
+    3: { SALARY_PROGRAM: 0, SALARY_ADMIN: 0, TDS_DEDUCTION: 0, CAPEX: 0, TRAVEL: 0, PROGRAM: 0, ADMIN: 0 },
+    4: { SALARY_PROGRAM: 0, SALARY_ADMIN: 0, TDS_DEDUCTION: 0, CAPEX: 0, TRAVEL: 0, PROGRAM: 0, ADMIN: 0 },
+    5: { SALARY_PROGRAM: 0, SALARY_ADMIN: 0, TDS_DEDUCTION: 0, CAPEX: 0, TRAVEL: 0, PROGRAM: 0, ADMIN: 0 },
   };
 
   for (const exp of validExpenses) {
@@ -371,6 +382,7 @@ export function computeUcWorkbookModel(input: UcWorkbookInput): UcWorkbookModel 
   const runningBudget: Record<UcCategoryKey, number> = {
     SALARY_PROGRAM: 0,
     SALARY_ADMIN: 0,
+    TDS_DEDUCTION: 0,
     CAPEX: 0,
     TRAVEL: 0,
     PROGRAM: 0,
@@ -379,6 +391,7 @@ export function computeUcWorkbookModel(input: UcWorkbookInput): UcWorkbookModel 
   const runningActual: Record<UcCategoryKey, number> = {
     SALARY_PROGRAM: 0,
     SALARY_ADMIN: 0,
+    TDS_DEDUCTION: 0,
     CAPEX: 0,
     TRAVEL: 0,
     PROGRAM: 0,

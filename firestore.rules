@@ -188,7 +188,7 @@ service cloud.firestore {
         && isValidId(data.grantId)
         && (!('projectId' in data) || isValidId(data.projectId))
         && isStringInRange(data.category, 1, 120)
-        && (!('ucCategory' in data) || data.ucCategory in ['SALARY_PROGRAM', 'SALARY_ADMIN', 'CAPEX', 'TRAVEL', 'PROGRAM', 'ADMIN'])
+        && (!('ucCategory' in data) || data.ucCategory in ['SALARY_PROGRAM', 'SALARY_ADMIN', 'TDS_DEDUCTION', 'CAPEX', 'TRAVEL', 'PROGRAM', 'ADMIN'])
         && isNonNegNumber(data.amount)
         && isStringInRange(data.transactionDate, 4, 30)
         && (!('voucherNumber' in data) || isStringInRange(data.voucherNumber, 0, 80))

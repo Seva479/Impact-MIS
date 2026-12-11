@@ -242,6 +242,8 @@ test('entry type, fund type, UC category, payment mode, status, and INR amount h
 
   assert.equal(normalizeUcCategory('1a. Salaries & Consultancy – Program staff'), 'SALARY_PROGRAM');
   assert.equal(normalizeUcCategory('1b. Salaries & Consultancy – Admin staff'), 'SALARY_ADMIN');
+  assert.equal(normalizeUcCategory('1c. TDS Deduction'), 'TDS_DEDUCTION');
+  assert.equal(normalizeUcCategory('TDS_DEDUCTION'), 'TDS_DEDUCTION');
   assert.equal(normalizeUcCategory('2. CAPEX'), 'CAPEX');
   assert.equal(normalizeUcCategory('3. Travel / Boarding & Lodging'), 'TRAVEL');
   assert.equal(normalizeUcCategory('4. Program expenses'), 'PROGRAM');

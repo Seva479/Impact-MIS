@@ -240,6 +240,7 @@ export function normalizeUcCategory(raw: unknown, fallbackText = ''): UcCategory
   const lower = s.toLowerCase();
   if (/^1a\b/.test(lower)) return 'SALARY_PROGRAM';
   if (/^1b\b/.test(lower)) return 'SALARY_ADMIN';
+  if (/^1c\b/.test(lower)) return 'TDS_DEDUCTION';
   if (/^2\b/.test(lower)) return 'CAPEX';
   if (/^3\b/.test(lower)) return 'TRAVEL';
   if (/^4\b/.test(lower)) return 'PROGRAM';

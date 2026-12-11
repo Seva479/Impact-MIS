@@ -105,7 +105,7 @@ export interface FirestoreExpense {
   grantId: string;
   projectId: string;
   category: string;
-  ucCategory: 'SALARY_PROGRAM' | 'SALARY_ADMIN' | 'CAPEX' | 'TRAVEL' | 'PROGRAM' | 'ADMIN';
+  ucCategory: 'SALARY_PROGRAM' | 'SALARY_ADMIN' | 'TDS_DEDUCTION' | 'CAPEX' | 'TRAVEL' | 'PROGRAM' | 'ADMIN';
   amount: number;
   transactionDate: string;
   voucherNumber: string;
