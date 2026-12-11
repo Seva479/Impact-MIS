@@ -21,7 +21,11 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, fileToBase64 } from '../../lib/api';
-import { getActiveDataOwnerId, recordExplicitDeletion } from '../../lib/persistentDataStore';
+import {
+  getActiveDataOwnerId,
+  recordExplicitDeletion,
+  recordExplicitDeletions,
+} from '../../lib/persistentDataStore';
 import { saveGrantUcMetadataInFirestore } from '../../lib/firestoreService';
 import { useI18n } from '../../lib/i18n';
 import { UcPreviewModal } from './UcPreviewModal';
@@ -536,10 +540,9 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
           `/api/grants/${grantId}?deleteLinkedTransactions=${deleteLinkedTx ? 'true' : 'false'}`,
           { method: 'DELETE' }
         );
-        await recordExplicitDeletion(ownerId, grantId).catch(() => {});
-        for (const txId of res.deletedTxIds ?? []) {
-          await recordExplicitDeletion(ownerId, txId).catch(() => {});
-        }
+        await recordExplicitDeletions(ownerId, [grantId, ...(res.deletedTxIds ?? [])]).catch(
+          () => {}
+        );
         setSelectedGrantIds((prev) => prev.filter((id) => id !== grantId));
         if (expForm.grantId === grantId) {
           setExpForm((prev) => ({ ...prev, grantId: '' }));
@@ -550,32 +553,39 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
             : 'Grant permanently deleted.'
         );
       } else if (deleteConfirm.kind === 'grants_bulk') {
-        const res = await apiFetch<{
-          ok: boolean;
-          deletedCount: number;
-          deletedGrantIds: string[];
-          deletedTxIds?: string[];
-        }>('/api/grants/bulk', {
-          method: 'DELETE',
-          body: JSON.stringify({
-            ids: deleteConfirm.ids,
-            deleteLinkedTransactions: deleteLinkedTx,
-          }),
-        });
-        for (const gid of res.deletedGrantIds ?? deleteConfirm.ids) {
-          await recordExplicitDeletion(ownerId, gid).catch(() => {});
+        const batchSize = 500;
+        let totalDeletedGrants = 0;
+        const allDeletedGrantIds: string[] = [];
+        const allDeletedTxIds: string[] = [];
+        for (let i = 0; i < deleteConfirm.ids.length; i += batchSize) {
+          const chunk = deleteConfirm.ids.slice(i, i + batchSize);
+          const res = await apiFetch<{
+            ok: boolean;
+            deletedCount: number;
+            deletedGrantIds: string[];
+            deletedTxIds?: string[];
+          }>('/api/grants/bulk', {
+            method: 'DELETE',
+            body: JSON.stringify({
+              ids: chunk,
+              deleteLinkedTransactions: deleteLinkedTx,
+            }),
+          });
+          totalDeletedGrants += res.deletedCount ?? chunk.length;
+          allDeletedGrantIds.push(...(res.deletedGrantIds ?? chunk));
+          allDeletedTxIds.push(...(res.deletedTxIds ?? []));
         }
-        for (const txId of res.deletedTxIds ?? []) {
-          await recordExplicitDeletion(ownerId, txId).catch(() => {});
-        }
+        await recordExplicitDeletions(ownerId, [...allDeletedGrantIds, ...allDeletedTxIds]).catch(
+          () => {}
+        );
         setSelectedGrantIds([]);
         if (deleteConfirm.ids.includes(expForm.grantId)) {
           setExpForm((prev) => ({ ...prev, grantId: '' }));
         }
         setNotice(
-          res.deletedTxIds && res.deletedTxIds.length > 0
-            ? `Deleted ${res.deletedCount} grant(s) and ${res.deletedTxIds.length} linked ledger entry(s).`
-            : `Deleted ${res.deletedCount} grant(s) permanently.`
+          allDeletedTxIds.length > 0
+            ? `Deleted ${totalDeletedGrants} grant(s) and ${allDeletedTxIds.length} linked ledger entry(s).`
+            : `Deleted ${totalDeletedGrants} grant(s) permanently.`
         );
       } else if (deleteConfirm.kind === 'tx') {
         const txId = deleteConfirm.ids[0];
@@ -584,19 +594,27 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
         setSelectedTxIds((prev) => prev.filter((id) => id !== txId));
         setNotice('Ledger entry permanently deleted.');
       } else if (deleteConfirm.kind === 'tx_bulk') {
-        const res = await apiFetch<{
-          ok: boolean;
-          deletedCount: number;
-          deletedIds: string[];
-        }>('/api/finance/bulk', {
-          method: 'DELETE',
-          body: JSON.stringify({ ids: deleteConfirm.ids }),
-        });
-        for (const txId of res.deletedIds ?? deleteConfirm.ids) {
-          await recordExplicitDeletion(ownerId, txId).catch(() => {});
+        const batchSize = 500;
+        let totalDeleted = 0;
+        const allDeletedIds: string[] = [];
+        for (let i = 0; i < deleteConfirm.ids.length; i += batchSize) {
+          const chunk = deleteConfirm.ids.slice(i, i + batchSize);
+          const res = await apiFetch<{
+            ok: boolean;
+            deletedCount: number;
+            deletedIds: string[];
+          }>('/api/finance/bulk', {
+            method: 'DELETE',
+            body: JSON.stringify({ ids: chunk }),
+          });
+          totalDeleted += res.deletedCount ?? chunk.length;
+          allDeletedIds.push(...(res.deletedIds ?? chunk));
         }
+        await recordExplicitDeletions(ownerId, allDeletedIds).catch(() => {});
         setSelectedTxIds([]);
-        setNotice(`Deleted ${res.deletedCount} ledger entr${res.deletedCount === 1 ? 'y' : 'ies'} permanently.`);
+        setNotice(
+          `Deleted ${totalDeleted} ledger entr${totalDeleted === 1 ? 'y' : 'ies'} permanently.`
+        );
       }
       setDeleteConfirm(null);
       await loadAll();

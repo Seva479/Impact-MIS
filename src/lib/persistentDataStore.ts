@@ -610,18 +610,26 @@ export async function listPersistentRecordsForOwner(
 }
 
 /**
- * Records a user-initiated single-record deletion so merge reconciliation knows
- * the user intentionally deleted this record (never called on logout/login).
+ * Records user-initiated deletions in a single IndexedDB write so merge reconciliation knows
+ * the user intentionally deleted these records (never called on logout/login).
  */
-export async function recordExplicitDeletion(ownerId: string, recordId: string): Promise<void> {
-  const cleanId = String(recordId || '').trim();
-  if (!cleanId) return;
+export async function recordExplicitDeletions(
+  ownerId: string,
+  recordIds: string[]
+): Promise<void> {
+  const cleanIds = recordIds.map((id) => String(id || '').trim()).filter(Boolean);
+  if (cleanIds.length === 0) return;
   const existing = await loadPersistentRecord<string[]>(ownerId, EXPLICIT_DELETIONS_KEY);
   const next = new Set(existing?.value ?? []);
-  next.add(cleanId);
-  // Keep latest 500 explicit deletion tombstones
-  const list = Array.from(next).slice(-500);
+  for (const id of cleanIds) {
+    next.add(id);
+  }
+  const list = Array.from(next).slice(-25000);
   await savePersistentRecord(ownerId, EXPLICIT_DELETIONS_KEY, list);
+}
+
+export async function recordExplicitDeletion(ownerId: string, recordId: string): Promise<void> {
+  await recordExplicitDeletions(ownerId, [recordId]);
 }
 
 export async function getExplicitDeletions(ownerId: string): Promise<Set<string>> {

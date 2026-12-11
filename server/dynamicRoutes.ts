@@ -21,6 +21,7 @@ import {
   type UcCategoryKey,
 } from '../src/utils/ucExcelGenerator.ts';
 import {
+  deleteFinanceEntriesFromPg,
   deleteFinanceEntryFromPg,
   deleteUcBudgetHeadFromPg,
   upsertFinanceEntryToPg,
@@ -1033,8 +1034,8 @@ export function registerDynamicModuleRoutes(
       res.status(400).json({ error: 'Select at least one grant to delete.' });
       return;
     }
-    if (rawIds.length > 500) {
-      res.status(400).json({ error: 'Cannot delete more than 500 grants at once.' });
+    if (rawIds.length > 50000) {
+      res.status(400).json({ error: 'Cannot delete more than 50,000 grants in a single request.' });
       return;
     }
 
@@ -1113,8 +1114,8 @@ export function registerDynamicModuleRoutes(
       throw err;
     }
 
-    for (const txId of deletedTxIds) {
-      void deleteFinanceEntryFromPg(txId).catch(() => {});
+    if (deletedTxIds.length > 0) {
+      void deleteFinanceEntriesFromPg(deletedTxIds).catch(() => {});
     }
     for (const url of receiptUrlsToRemove) {
       const m = /^\/api\/uploads\/(bill_[0-9a-f-]+\.(?:png|jpg|webp|pdf))$/.exec(url);
@@ -2048,8 +2049,8 @@ export function registerDynamicModuleRoutes(
       res.status(400).json({ error: 'Select at least one ledger entry to delete.' });
       return;
     }
-    if (rawIds.length > 500) {
-      res.status(400).json({ error: 'Cannot delete more than 500 entries at once.' });
+    if (rawIds.length > 50000) {
+      res.status(400).json({ error: 'Cannot delete more than 50,000 entries in a single request.' });
       return;
     }
 
@@ -2106,8 +2107,8 @@ export function registerDynamicModuleRoutes(
       throw err;
     }
 
-    for (const txId of deletedIds) {
-      void deleteFinanceEntryFromPg(txId).catch(() => {});
+    if (deletedIds.length > 0) {
+      void deleteFinanceEntriesFromPg(deletedIds).catch(() => {});
     }
     for (const url of receiptUrlsToRemove) {
       const m = /^\/api\/uploads\/(bill_[0-9a-f-]+\.(?:png|jpg|webp|pdf))$/.exec(url);

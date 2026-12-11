@@ -1,4 +1,4 @@
-import { desc, eq } from 'drizzle-orm';
+import { desc, eq, inArray } from 'drizzle-orm';
 import { pgDb, isCloudSqlEnabled } from './index.ts';
 import {
   cloudUsers,
@@ -204,6 +204,20 @@ export async function deleteFinanceEntryFromPg(externalId: string): Promise<void
     await pgDb.delete(financeEntries).where(eq(financeEntries.externalId, externalId));
   } catch (error) {
     console.error('Cloud SQL finance entry delete failed:', error);
+    throw new Error('Database delete failed. Please try again later.', { cause: error });
+  }
+}
+
+export async function deleteFinanceEntriesFromPg(externalIds: string[]): Promise<void> {
+  if (!isCloudSqlEnabled() || externalIds.length === 0) return;
+  try {
+    const chunkSize = 250;
+    for (let i = 0; i < externalIds.length; i += chunkSize) {
+      const chunk = externalIds.slice(i, i + chunkSize);
+      await pgDb.delete(financeEntries).where(inArray(financeEntries.externalId, chunk));
+    }
+  } catch (error) {
+    console.error('Cloud SQL bulk finance entries delete failed:', error);
     throw new Error('Database delete failed. Please try again later.', { cause: error });
   }
 }
