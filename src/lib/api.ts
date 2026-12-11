@@ -110,6 +110,7 @@ export async function apiFetch<T = unknown>(
     url.startsWith('/api/auth/login') ||
     url.startsWith('/api/auth/google-super-admin') ||
     url.startsWith('/api/auth/firebase-super-admin-refresh') ||
+    url.startsWith('/api/auth/firebase-session-refresh') ||
     url.startsWith('/api/auth/session') ||
     url.startsWith('/api/auth/me');
 

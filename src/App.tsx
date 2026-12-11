@@ -248,7 +248,7 @@ export default function App() {
     }
   }
 
-  async function tryFirebaseSuperAdminRestore(
+  async function tryFirebaseSessionRestore(
     explicitFbUser?: FirebaseUser | null
   ): Promise<{ token: string; user: AuthUser } | null> {
     try {
@@ -261,22 +261,29 @@ export default function App() {
       const idToken = await fbUser.getIdToken();
       if (!idToken) return null;
 
-      const res = await fetch('/api/auth/firebase-super-admin-refresh', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          Authorization: `Bearer ${idToken}`,
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-      });
-      if (!res.ok) return null;
-      const body = (await res.json().catch(() => null)) as {
-        token?: string;
-        user?: AuthUser;
-      } | null;
-      if (!body?.token || !body?.user) return null;
-      setAuthToken(body.token);
-      return { token: body.token, user: body.user };
+      for (const endpoint of [
+        '/api/auth/firebase-session-refresh',
+        '/api/auth/firebase-super-admin-refresh',
+      ]) {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+        });
+        if (!res.ok) continue;
+        const body = (await res.json().catch(() => null)) as {
+          token?: string;
+          user?: AuthUser;
+        } | null;
+        if (body?.token && body?.user) {
+          setAuthToken(body.token);
+          return { token: body.token, user: body.user };
+        }
+      }
+      return null;
     } catch {
       return null;
     }
@@ -286,30 +293,62 @@ export default function App() {
     void testConnection();
     let cancelled = false;
 
-    const hydrateReadOnlyFromLastProfile = () => {
+    const hydrateFromLastProfile = (markExpired: boolean) => {
       const lastProfile = loadLastProfileMeta();
       if (!lastProfile) {
         setAuthToken(null);
         return false;
       }
-      setAuthToken(null);
+      if (markExpired) {
+        setAuthToken(null);
+      }
       setActiveDataOwnerId(lastProfile.user);
       setUser(lastProfile.user);
       const restoredRoute = canAccessRoute(lastProfile.user, lastProfile.lastRoute as AppRoute)
         ? (lastProfile.lastRoute as AppRoute)
         : defaultRouteFor(lastProfile.user);
       setActiveRoute(restoredRoute);
-      setSessionExpired(true);
+      setSessionExpired(markExpired);
       return true;
+    };
+
+    const fetchSessionWithRetry = async () => {
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const res = await fetch('/api/auth/session', {
+            credentials: 'same-origin',
+            headers: { 'X-Requested-With': 'XMLHttpRequest' },
+          });
+          if (res.status === 502 || res.status === 503 || res.status === 504) {
+            lastErr = new Error(`Server waking up (${res.status})`);
+            await new Promise((resolve) => window.setTimeout(resolve, 800 * (attempt + 1)));
+            continue;
+          }
+          if (!res.ok) {
+            throw new Error(`Session check failed (${res.status})`);
+          }
+          return (await res.json()) as {
+            authenticated: boolean;
+            user: AuthUser | null;
+            token?: string;
+          };
+        } catch (err) {
+          lastErr = err;
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            throw err;
+          }
+          if (attempt < 2) {
+            await new Promise((resolve) => window.setTimeout(resolve, 800 * (attempt + 1)));
+          }
+        }
+      }
+      throw lastErr ?? new Error('Unable to reach server');
     };
 
     (async () => {
       try {
-        const res = await apiFetch<{
-          authenticated: boolean;
-          user: AuthUser | null;
-          token?: string;
-        }>('/api/auth/session');
+        const res = await fetchSessionWithRetry();
         if (cancelled) return;
         if (res.authenticated && res.user) {
           if (res.token) setAuthToken(res.token);
@@ -333,8 +372,8 @@ export default function App() {
           setActiveRoute(preferredRoute);
           return;
         }
-        // If server session was reset (e.g. cold restart), silently restore Super Admin via Firebase Auth
-        const restored = await tryFirebaseSuperAdminRestore();
+        // If server session was reset (e.g. cold restart), silently restore via verified Firebase Auth
+        const restored = await tryFirebaseSessionRestore();
         if (cancelled) return;
         if (restored) {
           setActiveDataOwnerId(restored.user);
@@ -345,16 +384,24 @@ export default function App() {
             ]);
           }
           if (cancelled) return;
+          const lastProfile = loadLastProfileMeta();
+          const preferredRoute =
+            lastProfile &&
+            lastProfile.user.id === restored.user.id &&
+            canAccessRoute(restored.user, lastProfile.lastRoute as AppRoute)
+              ? (lastProfile.lastRoute as AppRoute)
+              : defaultRouteFor(restored.user);
           setSessionExpired(false);
           setUser(restored.user);
-          setActiveRoute(defaultRouteFor(restored.user));
+          setActiveRoute(preferredRoute);
         } else {
-          // Session expired: keep the last known workspace visible in Read-Only mode from IndexedDB!
-          hydrateReadOnlyFromLastProfile();
+          // Session genuinely absent on server: keep workspace visible in Read-Only mode from IndexedDB!
+          hydrateFromLastProfile(true);
         }
       } catch {
         if (cancelled) return;
-        hydrateReadOnlyFromLastProfile();
+        // Offline or temporary server wake-up: hydrate from IndexedDB WITHOUT falsely marking Session Expired!
+        hydrateFromLastProfile(false);
       } finally {
         if (!cancelled) setRestoringSession(false);
       }
@@ -432,9 +479,9 @@ export default function App() {
           }
         }
 
-        // 2. If server cookie is gone, try silent Super Admin recovery via Firebase Auth
+        // 2. If server cookie is gone, try silent recovery via verified Firebase Auth
         if (!baseToken || !baseUser) {
-          const restored = await tryFirebaseSuperAdminRestore(auth.currentUser);
+          const restored = await tryFirebaseSessionRestore(auth.currentUser);
           if (restored) {
             baseToken = restored.token;
             baseUser = restored.user;
@@ -492,14 +539,45 @@ export default function App() {
     };
   }, []);
 
-  // Keep active sessions alive automatically every 15 minutes and whenever returning to the tab
+  // Continuously keep the 365-day rolling session alive every 10 minutes and on tab focus/visibility/online
   useEffect(() => {
-    if (!user || sessionExpired) return;
-    let lastRefreshAt = Date.now();
-    const keepAlive = () => {
+    if (!user) return;
+    let lastRefreshAt = 0;
+
+    const keepAlive = (force = false) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       const now = Date.now();
-      if (now - lastRefreshAt < 5 * 60 * 1000) return;
+      if (!force && now - lastRefreshAt < 2 * 60 * 1000) return;
       lastRefreshAt = now;
+
+      if (sessionExpired) {
+        // Silently check if session or Firebase auth recovered once back online/focused
+        void fetch('/api/auth/session', {
+          credentials: 'same-origin',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then(async (sess: { authenticated?: boolean; token?: string; user?: AuthUser } | null) => {
+            if (sess?.authenticated && sess.user) {
+              if (sess.token) setAuthToken(sess.token);
+              setUser(sess.user);
+              setSessionExpired(false);
+              setReLoginModalOpen(false);
+              return;
+            }
+            const fbRecovered = await tryFirebaseSessionRestore(auth.currentUser);
+            if (fbRecovered) {
+              setUser(fbRecovered.user);
+              setSessionExpired(false);
+              setReLoginModalOpen(false);
+            }
+          })
+          .catch(() => {
+            // Stay calmly in Read-Only mode
+          });
+        return;
+      }
+
       void apiFetch<{ ok: boolean; token?: string }>('/api/auth/refresh', {
         method: 'POST',
       })
@@ -511,16 +589,23 @@ export default function App() {
         });
     };
 
-    const intervalId = window.setInterval(keepAlive, 15 * 60 * 1000);
+    const intervalId = window.setInterval(() => keepAlive(false), 10 * 60 * 1000);
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        keepAlive();
+        keepAlive(false);
       }
     };
+    const handleFocus = () => keepAlive(false);
+    const handleOnline = () => keepAlive(true);
+
     document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('online', handleOnline);
     return () => {
       window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('online', handleOnline);
     };
   }, [user, sessionExpired]);
 

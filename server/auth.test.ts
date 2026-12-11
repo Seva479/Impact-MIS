@@ -6,11 +6,13 @@ import {
   createAuthMiddlewares,
   parseSessionCookie,
   registerSessionStore,
+  renewSessionToken,
   revokeSessionToken,
   SESSION_COOKIE_NAME,
   setSessionCookie,
   signSessionToken,
   TOKEN_TTL_MS,
+  TOKEN_TTL_SECONDS,
   touchSessionToken,
   verifySessionToken,
   type TokenPayload,
@@ -65,7 +67,7 @@ function setupMockStore() {
   return { persisted, revoked };
 }
 
-test('persistent session store issues 30-day signed tokens that survive store reset and revoke cleanly', () => {
+test('persistent session store issues 365-day signed tokens that survive store reset and revoke cleanly', () => {
   const { persisted } = setupMockStore();
 
   const token = signSessionToken(mockUser);
@@ -77,7 +79,7 @@ test('persistent session store issues 30-day signed tokens that survive store re
   const verified = verifySessionToken(token);
   assert.equal(verified?.userId, mockUser.id);
   assert.equal(verified?.organizationId, mockUser.organizationId);
-  assert.ok(verified && verified.exp - Date.now() > 29 * 24 * 60 * 60 * 1000);
+  assert.ok(verified && verified.exp - Date.now() > 364 * 24 * 60 * 60 * 1000);
 
   // Even if volatile session table resets (e.g. Cloud Run restart), HMAC-signed token re-hydrates
   persisted.clear();
@@ -90,7 +92,7 @@ test('persistent session store issues 30-day signed tokens that survive store re
   assert.equal(verifySessionToken(token), null);
 });
 
-test('touchSessionToken slides session expiry forward and refreshes cookie when active', () => {
+test('touchSessionToken and renewSessionToken roll 365-day expiry forward without dropping concurrent requests', () => {
   const { persisted } = setupMockStore();
   const token = signSessionToken(mockUser);
   const payload = verifySessionToken(token)!;
@@ -116,7 +118,21 @@ test('touchSessionToken slides session expiry forward and refreshes cookie when 
   const stored = Array.from(persisted.values())[0];
   assert.ok(stored.exp >= Date.now() + TOKEN_TTL_MS - 5000);
   assert.match(headers['set-cookie'], /HttpOnly/);
-  assert.match(headers['set-cookie'], /Max-Age=2592000/);
+  assert.match(headers['set-cookie'], new RegExp(`Max-Age=${TOKEN_TTL_SECONDS}`));
+
+  // Force-rotate emits a brand new signed 365-day token while keeping previous token valid for in-flight calls
+  const rotated = renewSessionToken(
+    { secure: false, headers: { 'x-forwarded-proto': 'https' } } as unknown as Request,
+    res,
+    mockUser,
+    token,
+    payload,
+    { viaCookie: true, forceRotate: true }
+  );
+  assert.notEqual(rotated, token);
+  assert.equal(verifySessionToken(rotated)?.userId, mockUser.id);
+  assert.equal(verifySessionToken(token)?.userId, mockUser.id);
+  assert.match(headers['set-cookie'], new RegExp(`Max-Age=${TOKEN_TTL_SECONDS}`));
 });
 
 test('setSessionCookie emits Secure SameSite=None Partitioned on HTTPS and SameSite=Lax on localhost HTTP', () => {

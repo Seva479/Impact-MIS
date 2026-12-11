@@ -18,7 +18,15 @@ env:
     availability:
       - RUNTIME
 
-  # Optional: uncomment after storing secrets in Google Cloud Secret Manager
+  # Recommended: set a persistent SESSION_SECRET in Secret Manager via
+  # `firebase apphosting:secrets:set SESSION_SECRET` (any 32+ char random string)
+  # so login sessions stay active across container restarts and scaling:
+  # - variable: SESSION_SECRET
+  #   secret: SESSION_SECRET
+  #   availability:
+  #     - RUNTIME
+  #
+  # Optional: uncomment after storing GEMINI_API_KEY in Secret Manager
   # via `firebase apphosting:secrets:set GEMINI_API_KEY`
   # - variable: GEMINI_API_KEY
   #   secret: GEMINI_API_KEY

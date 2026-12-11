@@ -2,11 +2,11 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { FINANCE_ROLES, type AuthUser, type SystemRole } from '../src/types/mis.ts';
 
-// 30-day rolling session lifetime; renewed automatically while the user is active
-export const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-const TOKEN_TTL_SECONDS = Math.floor(TOKEN_TTL_MS / 1000);
-// Refresh session expiry & cookie once per hour of elapsed lifetime
-const SLIDING_RENEW_INTERVAL_MS = 60 * 60 * 1000;
+// 365-day rolling session lifetime; slides forward continuously so active users never expire
+export const TOKEN_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+export const TOKEN_TTL_SECONDS = Math.floor(TOKEN_TTL_MS / 1000);
+// Refresh session expiry & cookie every 15 minutes of elapsed lifetime
+const SLIDING_RENEW_INTERVAL_MS = 15 * 60 * 1000;
 export const SESSION_COOKIE_NAME = 'impactmis_sid';
 
 // Ephemeral fallback key when SESSION_SECRET env var is not configured
@@ -227,6 +227,41 @@ export function touchSessionToken(
   if (options.viaCookie) {
     setSessionCookie(req, res, token);
   }
+}
+
+/**
+ * Slides an active session forward AND rotates to a freshly signed 365-day token
+ * so both the DB expiry and embedded HMAC payload expiry continuously reset.
+ * Keeps the previous token valid in the session store for concurrent in-flight
+ * requests to prevent race-condition 401s (explicit logout revokes immediately).
+ */
+export function renewSessionToken(
+  req: Request,
+  res: Response,
+  user: AuthUser,
+  currentToken: string,
+  currentPayload: TokenPayload,
+  options: { viaCookie?: boolean; forceRotate?: boolean } = {}
+): string {
+  const now = Date.now();
+  const ageMs = TOKEN_TTL_MS - (currentPayload.exp - now);
+  const shouldRotate = options.forceRotate === true || ageMs >= 24 * 60 * 60 * 1000;
+
+  if (!shouldRotate) {
+    touchSessionToken(req, res, currentToken, currentPayload, {
+      viaCookie: options.viaCookie,
+      force: true,
+    });
+    return currentToken;
+  }
+
+  // Keep previous token alive briefly in DB for in-flight parallel requests, then issue fresh 365-day token
+  touchSessionToken(req, res, currentToken, currentPayload, { viaCookie: false, force: false });
+  const freshToken = signSessionToken(user);
+  if (options.viaCookie !== false) {
+    setSessionCookie(req, res, freshToken);
+  }
+  return freshToken;
 }
 
 export function revokeSessionToken(token: string | null | undefined): void {

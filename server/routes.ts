@@ -8,10 +8,10 @@ import {
   createAuthMiddlewares,
   hashPassword,
   parseSessionCookie,
+  renewSessionToken,
   revokeSessionToken,
   setSessionCookie,
   signSessionToken,
-  touchSessionToken,
   verifyPassword,
   verifySessionToken,
   type AuthedRequest,
@@ -591,6 +591,81 @@ apiRouter.post('/auth/firebase-super-admin-refresh', async (req, res) => {
   }
 });
 
+// Silent session recovery for any active user (Super Admin or NGO Admin/Staff) with a verified Firebase Google session
+apiRouter.post('/auth/firebase-session-refresh', async (req, res) => {
+  const authHeader = req.headers.authorization;
+  const idToken =
+    authHeader && authHeader.startsWith('Bearer ')
+      ? authHeader.slice('Bearer '.length).trim()
+      : '';
+  if (!idToken) {
+    res.status(401).json({ error: 'Missing Firebase ID token' });
+    return;
+  }
+
+  const apiKey = readFirebaseWebApiKey();
+  if (!apiKey) {
+    res.status(503).json({ error: 'Firebase verification is not configured on this server.' });
+    return;
+  }
+
+  try {
+    const verifyRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!verifyRes.ok) {
+      res.status(401).json({ error: 'Firebase session verification failed' });
+      return;
+    }
+
+    const body = (await verifyRes.json()) as {
+      users?: Array<{ email?: string; emailVerified?: boolean }>;
+    };
+    const fbUser = body.users?.[0];
+    const email = String(fbUser?.email ?? '').trim().toLowerCase();
+    if (!email || fbUser?.emailVerified !== true) {
+      res.status(403).json({ error: 'Verified Google email is required.' });
+      return;
+    }
+
+    ensureSuperAdminGoogleAccount();
+
+    const row = db
+      .prepare(
+        `SELECT u.id, u.organization_id, o.status AS org_status
+         FROM users u
+         LEFT JOIN organizations o ON o.id = u.organization_id
+         WHERE LOWER(TRIM(u.email)) = ? AND u.is_active = 1
+         ORDER BY CASE WHEN u.role = 'SUPER_ADMIN' THEN 0 ELSE 1 END
+         LIMIT 1`
+      )
+      .get(email) as { id: string; organization_id: string | null; org_status: string | null } | undefined;
+
+    if (!row || (row.organization_id && row.org_status !== 'ACTIVE')) {
+      res.status(403).json({ error: 'No active account matches this verified Google email.' });
+      return;
+    }
+
+    const user = loadActiveUserById(row.id);
+    if (!user) {
+      res.status(401).json({ error: 'Account unavailable' });
+      return;
+    }
+
+    const token = signSessionToken(user);
+    setSessionCookie(req, res, token);
+    res.json({ token, user });
+  } catch (err) {
+    console.error('Firebase session recovery error:', err);
+    res.status(502).json({ error: 'Unable to refresh session right now.' });
+  }
+});
+
 apiRouter.get('/auth/session', (req, res) => {
   const header = req.headers.authorization;
   const cookieToken = parseSessionCookie(req);
@@ -627,17 +702,19 @@ apiRouter.get('/auth/session', (req, res) => {
     return;
   }
 
-  // Slide session & cookie forward so active users never expire
-  touchSessionToken(req, res, token, payload, { viaCookie, force: true });
-  res.json({ authenticated: true, user, token });
+  // Slide & rotate session + cookie forward 365 days so active users never expire
+  const freshToken = renewSessionToken(req, res, user, token, payload, { viaCookie });
+  res.json({ authenticated: true, user, token: freshToken });
 });
 
 apiRouter.post('/auth/refresh', requireAuth, (req: AuthedRequest, res) => {
   const user = req.authUser!;
   const token = req.authToken!;
   const payload = req.authPayload!;
-  touchSessionToken(req, res, token, payload, { viaCookie: Boolean(req.authViaCookie), force: true });
-  res.json({ ok: true, user, token });
+  const freshToken = renewSessionToken(req, res, user, token, payload, {
+    viaCookie: true,
+  });
+  res.json({ ok: true, user, token: freshToken });
 });
 
 apiRouter.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
