@@ -1,3 +1,9 @@
+import {
+  getActiveDataOwnerId,
+  loadPersistentRecord,
+  savePersistentRecord,
+} from './persistentDataStore';
+
 const LEGACY_TOKEN_STORAGE_KEY = 'impactmis_auth_token';
 
 // Clear any legacy localStorage token left from earlier sessions
@@ -29,6 +35,14 @@ export function registerUnauthorizedHandler(handler: ((reason?: string) => void)
 
 export function registerSessionRecoveryHandler(handler: (() => Promise<string | null>) | null) {
   sessionRecoveryHandler = handler;
+}
+
+function isCacheableGetUrl(url: string): boolean {
+  return (
+    url.startsWith('/api/') &&
+    !url.startsWith('/api/auth/') &&
+    !url.startsWith('/api/cloud-backup/')
+  );
 }
 
 async function attemptSessionRecovery(): Promise<string | null> {
@@ -74,7 +88,23 @@ export async function apiFetch<T = unknown>(
   url: string,
   options: RequestInit = {}
 ): Promise<T> {
-  let res = await performFetch(url, options);
+  const method = String(options.method ?? 'GET').toUpperCase();
+  const canCacheGet = method === 'GET' && isCacheableGetUrl(url);
+  const cacheKey = `api:${url}`;
+
+  let res: Response;
+  try {
+    res = await performFetch(url, options);
+  } catch (networkErr) {
+    // Offline/network fallback: serve last persisted record from IndexedDB if available
+    if (canCacheGet && typeof window !== 'undefined') {
+      const cached = await loadPersistentRecord<T>(getActiveDataOwnerId(), cacheKey);
+      if (cached) {
+        return cached.value;
+      }
+    }
+    throw networkErr;
+  }
 
   const isAuthAttempt =
     url.startsWith('/api/auth/login') ||
@@ -83,7 +113,7 @@ export async function apiFetch<T = unknown>(
     url.startsWith('/api/auth/session') ||
     url.startsWith('/api/auth/me');
 
-  // Silently attempt to recover/renew the session once before ever logging the user out
+  // Silently attempt to recover/renew the session once before showing Session Expired
   if (res.status === 401 && !isAuthAttempt && sessionRecoveryHandler) {
     const recoveredToken = await attemptSessionRecovery();
     if (recoveredToken) {
@@ -103,14 +133,25 @@ export async function apiFetch<T = unknown>(
     }
 
     if (res.status === 401 && !isAuthAttempt) {
+      // Clear ONLY the in-memory auth token — NEVER clear IndexedDB or local user data
       authToken = null;
       unauthorizedHandler?.(message);
+
+      // Hydrate Read-Only view from IndexedDB for GET requests so data stays visible!
+      if (canCacheGet && typeof window !== 'undefined') {
+        const cached = await loadPersistentRecord<T>(getActiveDataOwnerId(), cacheKey);
+        if (cached) {
+          return cached.value;
+        }
+      }
+      if (method !== 'GET') {
+        throw new Error('Session expired. Please re-login to edit. Your data is safe.');
+      }
     }
 
     throw new Error(message);
   }
 
-  const method = String(options.method ?? 'GET').toUpperCase();
   if (
     typeof window !== 'undefined' &&
     (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') &&
@@ -121,7 +162,13 @@ export async function apiFetch<T = unknown>(
   }
 
   if (contentType.includes('application/json')) {
-    return (await res.json()) as T;
+    const json = (await res.json()) as T;
+    if (canCacheGet && typeof window !== 'undefined') {
+      void savePersistentRecord(getActiveDataOwnerId(), cacheKey, json).catch(() => {
+        // Non-blocking IndexedDB write
+      });
+    }
+    return json;
   }
   if (contentType.includes('text/html')) {
     throw new Error('Server returned an unexpected HTML response. Please refresh the page and retry.');

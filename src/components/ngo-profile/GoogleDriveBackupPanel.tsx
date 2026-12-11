@@ -28,6 +28,11 @@ import {
   uploadJsonBackupToDrive,
   type DriveBackupFileItem,
 } from '../../lib/googleDriveBackup';
+import {
+  clearAllUserDataExplicitly,
+  getActiveDataOwnerId,
+  listPersistentRecordsForOwner,
+} from '../../lib/persistentDataStore';
 
 interface StorageSettings {
   organizationId: string;
@@ -76,6 +81,10 @@ type PendingConfirmation =
       fileName: string;
       backupPayload: Record<string, unknown>;
       totalRows: number;
+    }
+  | {
+      kind: 'CLEAR_LOCAL_CACHE';
+      recordCount: number;
     };
 
 function formatBytes(size?: string): string {
@@ -119,6 +128,12 @@ export const GoogleDriveBackupPanel: React.FC = () => {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
+  const [localCacheCount, setLocalCacheCount] = useState<number>(0);
+
+  const refreshLocalCacheCount = useCallback(async () => {
+    const records = await listPersistentRecordsForOwner(getActiveDataOwnerId());
+    setLocalCacheCount(records.length);
+  }, []);
 
   const loadSettings = useCallback(async () => {
     setLoadingSettings(true);
@@ -134,6 +149,7 @@ export const GoogleDriveBackupPanel: React.FC = () => {
 
   useEffect(() => {
     void loadSettings();
+    void refreshLocalCacheCount();
     const unsub = initDriveAuthListener(
       (u, _token) => {
         setDriveConnected(true);
@@ -145,7 +161,7 @@ export const GoogleDriveBackupPanel: React.FC = () => {
       }
     );
     return unsub;
-  }, [loadSettings]);
+  }, [loadSettings, refreshLocalCacheCount]);
 
   const refreshDriveFileList = useCallback(async (folderId: string) => {
     const token = getDriveAccessToken();
@@ -429,6 +445,12 @@ export const GoogleDriveBackupPanel: React.FC = () => {
       await executeDriveDelete(action.file);
     } else if (action.kind === 'RESTORE_LOCAL_BACKUP') {
       await executeLocalRestore(action.backupPayload, action.fileName);
+    } else if (action.kind === 'CLEAR_LOCAL_CACHE') {
+      const removed = await clearAllUserDataExplicitly(getActiveDataOwnerId());
+      await refreshLocalCacheCount();
+      setNotice(
+        `Cleared ${removed} locally cached browser record(s). Your server and Google Drive data remain untouched.`
+      );
     }
   }
 
@@ -817,6 +839,29 @@ export const GoogleDriveBackupPanel: React.FC = () => {
         </div>
       </div>
 
+      {/* Persistent Local Vault (IndexedDB) — Explicit Delete Only */}
+      <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-0.5">
+          <div className="text-xs font-bold text-slate-900">
+            Persistent Local Browser Vault (IndexedDB): {localCacheCount} cached dataset(s)
+          </div>
+          <p className="text-[11px] text-slate-600">
+            Your data stays visible on this browser even if your session expires or you sign out. It is only cleared if you explicitly delete it below.
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={localCacheCount === 0}
+          onClick={() =>
+            setPendingConfirm({ kind: 'CLEAR_LOCAL_CACHE', recordCount: localCacheCount })
+          }
+          className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-40 cursor-pointer"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          Clear Local Browser Cache
+        </button>
+      </div>
+
       {/* Explicit Confirmation Modal for Overwrite / Restore / Delete */}
       {pendingConfirm && (
         <div
@@ -829,7 +874,8 @@ export const GoogleDriveBackupPanel: React.FC = () => {
             <div className="flex items-start gap-3">
               <div
                 className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
-                  pendingConfirm.kind === 'DELETE_DRIVE_BACKUP'
+                  pendingConfirm.kind === 'DELETE_DRIVE_BACKUP' ||
+                  pendingConfirm.kind === 'CLEAR_LOCAL_CACHE'
                     ? 'bg-red-100 text-red-700'
                     : 'bg-amber-100 text-amber-800'
                 }`}
@@ -846,6 +892,8 @@ export const GoogleDriveBackupPanel: React.FC = () => {
                     ? 'Restore Backup from Google Drive?'
                     : pendingConfirm.kind === 'DELETE_DRIVE_BACKUP'
                     ? 'Delete Backup from Google Drive?'
+                    : pendingConfirm.kind === 'CLEAR_LOCAL_CACHE'
+                    ? 'Clear Local Browser Data Cache?'
                     : 'Restore Backup from Local File?'}
                 </h3>
                 <p className="text-xs text-slate-600 leading-relaxed">
@@ -861,6 +909,8 @@ export const GoogleDriveBackupPanel: React.FC = () => {
                     `Are you sure you want to permanently delete "${pendingConfirm.file.name}" from your Google Drive? This action cannot be undone.`}
                   {pendingConfirm.kind === 'RESTORE_LOCAL_BACKUP' &&
                     `This will restore ${pendingConfirm.totalRows || 'all'} NGO record(s) from "${pendingConfirm.fileName}" into your current workspace.`}
+                  {pendingConfirm.kind === 'CLEAR_LOCAL_CACHE' &&
+                    `This will remove ${pendingConfirm.recordCount} cached dataset(s) stored in this browser's IndexedDB vault. Your server records and Google Drive backups will NOT be affected.`}
                 </p>
               </div>
             </div>
@@ -877,13 +927,16 @@ export const GoogleDriveBackupPanel: React.FC = () => {
                 type="button"
                 onClick={() => void handleConfirmPendingAction()}
                 className={`rounded-xl px-4 py-2 text-xs font-bold text-white cursor-pointer ${
-                  pendingConfirm.kind === 'DELETE_DRIVE_BACKUP'
+                  pendingConfirm.kind === 'DELETE_DRIVE_BACKUP' ||
+                  pendingConfirm.kind === 'CLEAR_LOCAL_CACHE'
                     ? 'bg-red-600 hover:bg-red-700'
                     : 'bg-emerald-700 hover:bg-emerald-800'
                 }`}
               >
                 {pendingConfirm.kind === 'DELETE_DRIVE_BACKUP'
                   ? 'Delete File'
+                  : pendingConfirm.kind === 'CLEAR_LOCAL_CACHE'
+                  ? 'Clear Local Cache'
                   : pendingConfirm.kind === 'OVERWRITE_DRIVE_BACKUP'
                   ? 'Confirm & Save'
                   : 'Confirm Restore'}

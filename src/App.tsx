@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
+  AlertTriangle,
   ArrowLeftCircle,
   CheckSquare,
   Eye,
   FolderKanban,
   LayoutDashboard,
   Loader2,
+  LogIn,
   Menu,
   Smartphone,
   Sparkles,
@@ -19,6 +21,13 @@ import {
   setAuthToken,
 } from './lib/api';
 import { signOutGoogle } from './lib/googleAuth';
+import { clearDriveTokenCache } from './lib/googleDriveBackup';
+import {
+  clearLastProfileMetaOnly,
+  loadLastProfileMeta,
+  saveLastProfileMeta,
+  setActiveDataOwnerId,
+} from './lib/persistentDataStore';
 import { auth, authFetch, testConnection } from './lib/firebase';
 import {
   isFirebaseReadyAndSignedIn,
@@ -28,6 +37,7 @@ import {
 } from './lib/firestoreService';
 import { FINANCE_ROLES, LEADERSHIP_ROLES, type AuthUser } from './types/mis';
 import { LoginView } from './components/auth/LoginView';
+import { ReLoginModal } from './components/auth/ReLoginModal';
 import { Sidebar, type AppRoute } from './components/layout/Sidebar';
 import { OfflineIndicator } from './components/pwa/OfflineIndicator';
 import { SuperAdminView } from './components/super-admin/SuperAdminView';
@@ -69,6 +79,8 @@ export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [restoringSession, setRestoringSession] = useState<boolean>(true);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [sessionExpired, setSessionExpired] = useState<boolean>(false);
+  const [reLoginModalOpen, setReLoginModalOpen] = useState<boolean>(false);
   const [adminBackup, setAdminBackup] = useState<{
     user: AuthUser;
     token: string | null;
@@ -273,6 +285,24 @@ export default function App() {
   useEffect(() => {
     void testConnection();
     let cancelled = false;
+
+    const hydrateReadOnlyFromLastProfile = () => {
+      const lastProfile = loadLastProfileMeta();
+      if (!lastProfile) {
+        setAuthToken(null);
+        return false;
+      }
+      setAuthToken(null);
+      setActiveDataOwnerId(lastProfile.user);
+      setUser(lastProfile.user);
+      const restoredRoute = canAccessRoute(lastProfile.user, lastProfile.lastRoute as AppRoute)
+        ? (lastProfile.lastRoute as AppRoute)
+        : defaultRouteFor(lastProfile.user);
+      setActiveRoute(restoredRoute);
+      setSessionExpired(true);
+      return true;
+    };
+
     (async () => {
       try {
         const res = await apiFetch<{
@@ -283,6 +313,7 @@ export default function App() {
         if (cancelled) return;
         if (res.authenticated && res.user) {
           if (res.token) setAuthToken(res.token);
+          setActiveDataOwnerId(res.user);
           if (res.user.role === 'SUPER_ADMIN') {
             await Promise.race([
               restoreWorkspacesFromCloudIfNeeded(res.token ?? getAuthToken()),
@@ -290,14 +321,23 @@ export default function App() {
             ]);
           }
           if (cancelled) return;
+          const lastProfile = loadLastProfileMeta();
+          const preferredRoute =
+            lastProfile &&
+            lastProfile.user.id === res.user.id &&
+            canAccessRoute(res.user, lastProfile.lastRoute as AppRoute)
+              ? (lastProfile.lastRoute as AppRoute)
+              : defaultRouteFor(res.user);
+          setSessionExpired(false);
           setUser(res.user);
-          setActiveRoute(defaultRouteFor(res.user));
+          setActiveRoute(preferredRoute);
           return;
         }
         // If server session was reset (e.g. cold restart), silently restore Super Admin via Firebase Auth
         const restored = await tryFirebaseSuperAdminRestore();
         if (cancelled) return;
         if (restored) {
+          setActiveDataOwnerId(restored.user);
           if (restored.user.role === 'SUPER_ADMIN') {
             await Promise.race([
               restoreWorkspacesFromCloudIfNeeded(restored.token),
@@ -305,14 +345,16 @@ export default function App() {
             ]);
           }
           if (cancelled) return;
+          setSessionExpired(false);
           setUser(restored.user);
           setActiveRoute(defaultRouteFor(restored.user));
         } else {
-          setAuthToken(null);
+          // Session expired: keep the last known workspace visible in Read-Only mode from IndexedDB!
+          hydrateReadOnlyFromLastProfile();
         }
       } catch {
         if (cancelled) return;
-        setAuthToken(null);
+        hydrateReadOnlyFromLastProfile();
       } finally {
         if (!cancelled) setRestoringSession(false);
       }
@@ -321,6 +363,14 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  // Persist non-secret profile pointer & active route so a reload after session expiry
+  // stays on the exact screen in Read-Only mode with IndexedDB data intact.
+  useEffect(() => {
+    if (!user || sessionExpired) return;
+    const safeRoute = canAccessRoute(user, activeRoute) ? activeRoute : defaultRouteFor(user);
+    saveLastProfileMeta(user, safeRoute);
+  }, [user, activeRoute, sessionExpired]);
 
   // Automatically back up full workspace to Firebase Firestore 2 seconds after any create/update/delete,
   // and immediately when impactmis:flush-cloud-backup is dispatched (e.g., after NGO creation or password reset).
@@ -430,11 +480,10 @@ export default function App() {
     });
 
     registerUnauthorizedHandler(() => {
+      // CRITICAL: Clear ONLY the auth token. NEVER clear user state or IndexedDB data!
+      // Keep the user on the current screen in Read-Only mode with the Session Expired banner.
       setAuthToken(null);
-      setAdminBackup(null);
-      setUser(null);
-      setMobileMenuOpen(false);
-      setSessionNotice('Your session expired. Please sign in again to continue.');
+      setSessionExpired(true);
     });
 
     return () => {
@@ -445,7 +494,7 @@ export default function App() {
 
   // Keep active sessions alive automatically every 15 minutes and whenever returning to the tab
   useEffect(() => {
-    if (!user) return;
+    if (!user || sessionExpired) return;
     let lastRefreshAt = Date.now();
     const keepAlive = () => {
       const now = Date.now();
@@ -473,11 +522,14 @@ export default function App() {
       window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [user]);
+  }, [user, sessionExpired]);
 
   async function handleAuthenticated(nextUser: AuthUser) {
     setSessionNotice(null);
+    setSessionExpired(false);
+    setReLoginModalOpen(false);
     setAdminBackup(null);
+    setActiveDataOwnerId(nextUser);
     if (nextUser.role === 'SUPER_ADMIN') {
       setRestoringSession(true);
       cloudRestoredRef.current = false;
@@ -491,7 +543,26 @@ export default function App() {
       }
     }
     setUser(nextUser);
-    setActiveRoute(defaultRouteFor(nextUser));
+    const nextRoute = defaultRouteFor(nextUser);
+    setActiveRoute(nextRoute);
+    saveLastProfileMeta(nextUser, nextRoute);
+  }
+
+  function handleReAuthenticated(reAuthUser: AuthUser) {
+    setSessionExpired(false);
+    setReLoginModalOpen(false);
+    setSessionNotice(null);
+    setActiveDataOwnerId(reAuthUser);
+    const isSameUser = userRef.current?.id === reAuthUser.id;
+    const nextRoute =
+      isSameUser && canAccessRoute(reAuthUser, activeRoute)
+        ? activeRoute
+        : defaultRouteFor(reAuthUser);
+    setUser(reAuthUser);
+    setActiveRoute(nextRoute);
+    saveLastProfileMeta(reAuthUser, nextRoute);
+    setCloudSyncRevision((prev) => prev + 1);
+    window.dispatchEvent(new Event('impactmis:submissions-updated'));
   }
 
   function handleStartImpersonation(targetUser: AuthUser, targetToken: string) {
@@ -536,12 +607,31 @@ export default function App() {
     }
     cloudRestoredRef.current = false;
     void apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    // CRITICAL: Clear ONLY authentication tokens & session pointers.
+    // NEVER clear IndexedDB (ImpactMIS_PersistentVault) or user data on logout!
     setAuthToken(null);
+    clearDriveTokenCache();
+    clearLastProfileMetaOnly();
     setAdminBackup(null);
     setUser(null);
+    setSessionExpired(false);
+    setReLoginModalOpen(false);
     setSessionNotice(null);
     setMobileMenuOpen(false);
     void signOutGoogle();
+  }
+
+  function handleSwitchAccountFromExpired() {
+    // Switch account without wiping IndexedDB data
+    setAuthToken(null);
+    clearDriveTokenCache();
+    clearLastProfileMetaOnly();
+    setAdminBackup(null);
+    setUser(null);
+    setSessionExpired(false);
+    setReLoginModalOpen(false);
+    setSessionNotice(null);
+    setMobileMenuOpen(false);
   }
 
   function navigateTo(route: AppRoute) {
@@ -603,6 +693,40 @@ export default function App() {
 
       <div className="flex-1 min-w-0 flex flex-col">
         <OfflineIndicator isOnline={isOnline} />
+
+        {/* Graceful Session Expired Banner — keeps user on current page with data intact */}
+        {sessionExpired && (
+          <div
+            role="alert"
+            aria-live="assertive"
+            data-testid="session-expired-banner"
+            className="sticky top-0 z-40 flex flex-wrap items-center justify-between gap-3 border-b border-red-700 bg-red-600 px-4 py-2.5 text-white shadow-md"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-red-100" aria-hidden="true" />
+              <span className="text-xs sm:text-sm font-semibold">
+                Session expired. Please re-login to edit. Your data is safe.
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setReLoginModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-xs font-bold text-red-700 shadow-xs hover:bg-red-50 transition-colors cursor-pointer"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                Re-login
+              </button>
+              <button
+                type="button"
+                onClick={handleSwitchAccountFromExpired}
+                className="rounded-lg border border-red-300/60 bg-red-700/60 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-red-700 transition-colors cursor-pointer"
+              >
+                Switch Account
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Mobile Top Bar (Dark Green) */}
         <header className="flex items-center justify-between border-b border-emerald-900 bg-emerald-950 px-4 py-3 text-white md:hidden">
@@ -743,6 +867,14 @@ export default function App() {
             })}
           </nav>
         )}
+        {/* In-Place Re-Login Modal (never navigates away or wipes local data) */}
+        <ReLoginModal
+          open={reLoginModalOpen}
+          initialEmail={user.email}
+          userRole={user.role}
+          onClose={() => setReLoginModalOpen(false)}
+          onReAuthenticated={handleReAuthenticated}
+        />
       </div>
     </div>
   );

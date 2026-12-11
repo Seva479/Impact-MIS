@@ -3,7 +3,7 @@ import {
   signInWithPopup,
   signOut,
 } from 'firebase/auth';
-import { auth } from './firebase';
+import { auth, firebasePersistenceReady } from './firebase';
 
 const SUPER_ADMIN_GOOGLE_SCOPES = [
   'https://www.googleapis.com/auth/userinfo.email',
@@ -18,6 +18,7 @@ export async function signInSuperAdminWithGoogle(): Promise<{
   email: string;
   displayName: string;
 }> {
+  await firebasePersistenceReady;
   const provider = new GoogleAuthProvider();
   SUPER_ADMIN_GOOGLE_SCOPES.forEach((scope) => provider.addScope(scope));
   provider.setCustomParameters({ prompt: 'select_account' });
