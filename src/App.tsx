@@ -19,7 +19,7 @@ import {
   setAuthToken,
 } from './lib/api';
 import { signOutGoogle } from './lib/googleAuth';
-import { auth, testConnection } from './lib/firebase';
+import { auth, authFetch, testConnection } from './lib/firebase';
 import {
   isFirebaseReadyAndSignedIn,
   loadWorkspaceBackupChunksFromFirestore,
@@ -151,6 +151,11 @@ export default function App() {
         } | null;
         if (!body?.ok || !Array.isArray(body.chunks)) return;
         await saveWorkspaceBackupChunksToFirestore(body.chunks);
+        try {
+          await authFetch('/api/cloudsql/workspace/sync', { method: 'POST' });
+        } catch {
+          // Non-blocking Cloud SQL sync when running outside Cloud SQL runtime
+        }
       } catch {
         // Non-blocking background backup; will retry on next mutation or logout
       }
@@ -177,12 +182,30 @@ export default function App() {
     cloudRestoredRef.current = true;
     cloudRestoreInProgressRef.current = true;
     try {
+      let pgRestoredRows = 0;
+      try {
+        const pgRes = await authFetch('/api/cloudsql/workspace');
+        if (pgRes.ok) {
+          const pgBody = (await pgRes.json().catch(() => null)) as {
+            ok?: boolean;
+            restoredRows?: number;
+          } | null;
+          pgRestoredRows = Number(pgBody?.restoredRows ?? 0);
+        }
+      } catch {
+        // Fall through to Firestore restore if Cloud SQL endpoint is unavailable
+      }
+
       const chunks = await loadWorkspaceBackupChunksFromFirestore();
       if (chunks.length === 0) {
         // No snapshot in Firestore yet — seed initial cloud backup from current workspace
         cloudRestoreInProgressRef.current = false;
         void backupWorkspacesToCloud(token);
-        return 0;
+        if (pgRestoredRows > 0) {
+          setCloudSyncRevision((prev) => prev + 1);
+          window.dispatchEvent(new Event('impactmis:submissions-updated'));
+        }
+        return pgRestoredRows;
       }
       const res = await fetch('/api/cloud-backup/restore', {
         method: 'POST',
@@ -194,12 +217,12 @@ export default function App() {
         },
         body: JSON.stringify({ chunks }),
       });
-      if (!res.ok) return 0;
+      if (!res.ok) return pgRestoredRows;
       const body = (await res.json().catch(() => null)) as {
         ok?: boolean;
         restoredRows?: number;
       } | null;
-      const restoredRows = Number(body?.restoredRows ?? 0);
+      const restoredRows = Math.max(pgRestoredRows, Number(body?.restoredRows ?? 0));
       if (restoredRows > 0) {
         setCloudSyncRevision((prev) => prev + 1);
         window.dispatchEvent(new Event('impactmis:submissions-updated'));

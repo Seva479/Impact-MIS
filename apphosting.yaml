@@ -1,0 +1,26 @@
+# Firebase App Hosting configuration for ImpactMIS
+# Docs: https://firebase.google.com/docs/app-hosting/configure
+
+runConfig:
+  cpu: 1
+  memoryMiB: 512
+  minInstances: 0
+  maxInstances: 4
+  concurrency: 80
+
+scripts:
+  buildCommand: npm run build
+  runCommand: node server.ts
+
+env:
+  - variable: NODE_ENV
+    value: production
+    availability:
+      - RUNTIME
+
+  # Optional: uncomment after storing secrets in Google Cloud Secret Manager
+  # via `firebase apphosting:secrets:set GEMINI_API_KEY`
+  # - variable: GEMINI_API_KEY
+  #   secret: GEMINI_API_KEY
+  #   availability:
+  #     - RUNTIME

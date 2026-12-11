@@ -401,6 +401,18 @@ registerSessionStore({
   );
   if (!orgCols.has('logo_url')) db.exec(`ALTER TABLE organizations ADD COLUMN logo_url TEXT`);
   if (!orgCols.has('photo_url')) db.exec(`ALTER TABLE organizations ADD COLUMN photo_url TEXT`);
+  if (!orgCols.has('storage_mode')) {
+    db.exec(`ALTER TABLE organizations ADD COLUMN storage_mode TEXT NOT NULL DEFAULT 'GOOGLE_DRIVE_ONLY'`);
+  }
+  if (!orgCols.has('drive_email')) db.exec(`ALTER TABLE organizations ADD COLUMN drive_email TEXT`);
+  if (!orgCols.has('drive_folder_id')) db.exec(`ALTER TABLE organizations ADD COLUMN drive_folder_id TEXT`);
+  if (!orgCols.has('drive_folder_name')) db.exec(`ALTER TABLE organizations ADD COLUMN drive_folder_name TEXT`);
+  if (!orgCols.has('drive_auto_backup')) {
+    db.exec(`ALTER TABLE organizations ADD COLUMN drive_auto_backup INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!orgCols.has('last_drive_backup_at')) {
+    db.exec(`ALTER TABLE organizations ADD COLUMN last_drive_backup_at TEXT`);
+  }
 
   const targetCols = new Set(
     (db.prepare(`PRAGMA table_info(targets)`).all() as { name: string }[]).map((c) => c.name)

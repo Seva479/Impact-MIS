@@ -59,7 +59,7 @@ interface ExpenditureSchema {
   projects: { id: string; code: string; name: string }[];
   districts: { id: string; name: string }[];
   villages: { id: string; name: string; districtId: string; districtName: string; talukaName: string }[];
-  approvers: { id: string; fullName: string; role: string }[];
+  approvers: { id: string; fullName: string; email?: string; role: string }[];
   paymentModes: string[];
   workflowStages: string[];
 }
@@ -461,7 +461,9 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
         donorName: g.donorName,
         budgetHead: g.budgetHead,
       })),
+      districts: schema?.districts ?? [],
       villages: schema?.villages ?? [],
+      approvers: schema?.approvers ?? [],
       budgetHeads: schema?.budgetHeads ?? [],
       ucBudgetHeads: (schema?.ucBudgetHeads ?? []).map((h) => ({
         name: h.name,
@@ -560,44 +562,65 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
         </div>
       )}
 
-      {/* Sub-Tabs */}
-      <div className="flex flex-wrap items-center gap-1 rounded-xl bg-emerald-100/70 p-1 w-fit">
-        <button
-          type="button"
-          onClick={() => setSubTab('entry')}
-          className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-            subTab === 'entry'
-              ? 'bg-emerald-800 text-white shadow-xs'
-              : 'text-emerald-900 hover:bg-white/70'
-          }`}
-        >
-          <Sparkles className="h-3.5 w-3.5" />
-          {t('finance.tabEntry')}
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubTab('grants')}
-          className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-            subTab === 'grants'
-              ? 'bg-emerald-800 text-white shadow-xs'
-              : 'text-emerald-900 hover:bg-white/70'
-          }`}
-        >
-          <Landmark className="h-3.5 w-3.5" />
-          {t('finance.tabGrants')} ({schema?.grants.length ?? 0})
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubTab('ledger')}
-          className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-            subTab === 'ledger'
-              ? 'bg-emerald-800 text-white shadow-xs'
-              : 'text-emerald-900 hover:bg-white/70'
-          }`}
-        >
-          <Receipt className="h-3.5 w-3.5" />
-          {t('finance.tabLedger')} ({transactions.length})
-        </button>
+      {/* Sub-Tabs & 3-in-1 Excel Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1 rounded-xl bg-emerald-100/70 p-1 w-fit">
+          <button
+            type="button"
+            onClick={() => setSubTab('entry')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+              subTab === 'entry'
+                ? 'bg-emerald-800 text-white shadow-xs'
+                : 'text-emerald-900 hover:bg-white/70'
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            {t('finance.tabEntry')}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('grants')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+              subTab === 'grants'
+                ? 'bg-emerald-800 text-white shadow-xs'
+                : 'text-emerald-900 hover:bg-white/70'
+            }`}
+          >
+            <Landmark className="h-3.5 w-3.5" />
+            {t('finance.tabGrants')} ({schema?.grants.length ?? 0})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('ledger')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+              subTab === 'ledger'
+                ? 'bg-emerald-800 text-white shadow-xs'
+                : 'text-emerald-900 hover:bg-white/70'
+            }`}
+          >
+            <Receipt className="h-3.5 w-3.5" />
+            {t('finance.tabLedger')} ({transactions.length})
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => downloadExpenditureTemplate(expenditureTemplateContext)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3.5 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-50 whitespace-nowrap transition-colors cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5 text-emerald-700" />
+            3-in-1 Excel Template (.xlsx)
+          </button>
+          <button
+            type="button"
+            onClick={() => setExpBulkModalOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-800 whitespace-nowrap transition-colors cursor-pointer"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            Upload Excel Data
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -620,33 +643,13 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
       ) : subTab === 'entry' ? (
         /* AUTO-GENERATED FINANCE ENTRY DEFAULT FORM (INCOME, GRANT & EXPENDITURE + UC BUDGET HEADS) */
         <div className="rounded-2xl border border-emerald-100 bg-white p-6 shadow-sm space-y-5">
-          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-emerald-50 pb-4">
-            <div>
-              <h2 className="text-base font-bold text-emerald-950">
-                Finance Entry Default Form — Income, Grant &amp; Expenditure (Auto-Generated from Grants Master)
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Record Income, Grant receipts, or Expenditure vouchers with UC-aligned Budget Heads, or bulk upload via Excel.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => downloadExpenditureTemplate(expenditureTemplateContext)}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 whitespace-nowrap transition-colors cursor-pointer"
-              >
-                <Download className="h-3.5 w-3.5 text-emerald-700" />
-                Download Excel Template (.xlsx)
-              </button>
-              <button
-                type="button"
-                onClick={() => setExpBulkModalOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-800 whitespace-nowrap transition-colors cursor-pointer"
-              >
-                <Upload className="h-3.5 w-3.5" />
-                Upload Excel Data
-              </button>
-            </div>
+          <div className="border-b border-emerald-50 pb-4">
+            <h2 className="text-base font-bold text-emerald-950">
+              Finance Entry Default Form — Income, Grant &amp; Expenditure (Auto-Generated from Grants Master)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Record Income, Grant receipts, or Expenditure vouchers with UC-aligned Budget Heads, or use the 3-in-1 Excel Template above to bulk upload Grants, Entries, and Approvals together.
+            </p>
           </div>
 
           {/* Entry Type Selector: Income, Grant, Expenditure */}

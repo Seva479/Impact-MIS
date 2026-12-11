@@ -26,7 +26,21 @@ import {
   uid,
 } from './db.ts';
 import { registerDynamicModuleRoutes } from './dynamicRoutes.ts';
-import { exportWorkspaceChunks, restoreWorkspaceChunks } from './cloudBackup.ts';
+import {
+  exportOrganizationBackup,
+  exportWorkspaceChunks,
+  restoreOrganizationBackup,
+  restoreWorkspaceChunks,
+} from './cloudBackup.ts';
+import { requireAuth as requireFirebaseAuth, type AuthRequest } from '../src/middleware/auth.ts';
+import { isCloudSqlEnabled } from '../src/db/index.ts';
+import {
+  getOrCreateCloudUser,
+  listFinanceEntriesFromPg,
+  listUcBudgetHeadsFromPg,
+  loadWorkspaceSnapshotFromPg,
+  saveWorkspaceSnapshotToPg,
+} from '../src/db/cloudStore.ts';
 import {
   buildExcelTemplate,
   computeTargetAttainment,
@@ -51,6 +65,69 @@ const { requireAuth, requireRole, requireFinanceAccess } =
   createAuthMiddlewares(loadActiveUserById);
 
 export const apiRouter = express.Router();
+
+let pgHydrationPromise: Promise<void> | null = null;
+let pgHydratedOnce = false;
+let pgSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleCloudSqlSnapshotSync() {
+  if (!isCloudSqlEnabled()) return;
+  if (pgSyncTimer) {
+    clearTimeout(pgSyncTimer);
+  }
+  pgSyncTimer = setTimeout(() => {
+    pgSyncTimer = null;
+    try {
+      const { chunks, totalRows } = exportWorkspaceChunks(db);
+      if (chunks.length === 0) return;
+      void saveWorkspaceSnapshotToPg(JSON.stringify(chunks), totalRows).catch((err) => {
+        console.error('Background Cloud SQL snapshot sync failed:', err);
+      });
+    } catch (err) {
+      console.error('Failed to prepare Cloud SQL snapshot:', err);
+    }
+  }, 800);
+}
+
+// Lazy one-time hydration on first incoming API request (no eager startup probe, no retry loops)
+apiRouter.use(async (req, res, next) => {
+  if (isCloudSqlEnabled() && !pgHydratedOnce) {
+    if (!pgHydrationPromise) {
+      pgHydratedOnce = true;
+      pgHydrationPromise = (async () => {
+        try {
+          const snap = await loadWorkspaceSnapshotFromPg('primary');
+          if (snap?.chunksJson) {
+            const parsed = JSON.parse(snap.chunksJson);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              restoreWorkspaceChunks(db, parsed);
+            }
+          }
+        } catch (err) {
+          console.error('Lazy Cloud SQL hydration skipped:', err);
+        }
+      })();
+    }
+    await pgHydrationPromise;
+  }
+
+  const method = req.method.toUpperCase();
+  if (
+    isCloudSqlEnabled() &&
+    ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) &&
+    !req.path.startsWith('/cloud-backup/restore') &&
+    !req.path.startsWith('/auth/logout') &&
+    !req.path.startsWith('/cloudsql/')
+  ) {
+    res.on('finish', () => {
+      if (res.statusCode >= 200 && res.statusCode < 400) {
+        scheduleCloudSqlSnapshotSync();
+      }
+    });
+  }
+
+  next();
+});
 
 function isValidUrl(val: string | null | undefined): boolean {
   if (!val) return true;
@@ -884,6 +961,11 @@ apiRouter.get(
   (_req: AuthedRequest, res) => {
     try {
       const { chunks, totalRows } = exportWorkspaceChunks(db);
+      if (isCloudSqlEnabled() && chunks.length > 0) {
+        void saveWorkspaceSnapshotToPg(JSON.stringify(chunks), totalRows).catch((err) => {
+          console.error('Cloud SQL mirror save failed:', err);
+        });
+      }
       res.json({
         ok: true,
         exportedAt: new Date().toISOString(),
@@ -913,6 +995,12 @@ apiRouter.post(
     }
     try {
       const result = restoreWorkspaceChunks(db, rawChunks);
+      if (isCloudSqlEnabled() && rawChunks.length > 0) {
+        const { chunks, totalRows } = exportWorkspaceChunks(db);
+        void saveWorkspaceSnapshotToPg(JSON.stringify(chunks), totalRows).catch((err) => {
+          console.error('Cloud SQL snapshot update after restore failed:', err);
+        });
+      }
       res.json({
         ok: true,
         restoredRows: result.restoredRows,
@@ -924,6 +1012,315 @@ apiRouter.post(
     }
   }
 );
+
+// ==========================================
+// 2B. NGO-OWNED GOOGLE DRIVE STORAGE & BACKUP
+// ==========================================
+
+apiRouter.get(
+  '/org-backup/storage-settings',
+  requireRole(['NGO_ADMIN', 'DIRECTOR', 'FINANCE_HEAD']),
+  (req: AuthedRequest, res) => {
+    const orgId = req.authUser!.organizationId;
+    if (!orgId) {
+      res.status(400).json({ error: 'Organization context missing' });
+      return;
+    }
+
+    const row = db
+      .prepare(
+        `SELECT id, name, slug, email, storage_mode, drive_email, drive_folder_id,
+                drive_folder_name, drive_auto_backup, last_drive_backup_at
+         FROM organizations WHERE id = ?`
+      )
+      .get(orgId) as Record<string, unknown> | undefined;
+
+    if (!row) {
+      res.status(404).json({ error: 'Organization not found' });
+      return;
+    }
+
+    const orgName = String(row.name ?? 'NGO Workspace');
+    const defaultFolderName = `ImpactMIS Backup — ${orgName}`.slice(0, 100);
+
+    res.json({
+      settings: {
+        organizationId: String(row.id),
+        organizationName: orgName,
+        organizationSlug: String(row.slug ?? ''),
+        adminEmail: req.authUser!.email,
+        storageMode:
+          String(row.storage_mode ?? 'GOOGLE_DRIVE_ONLY').toUpperCase() === 'CLOUD_SYNC'
+            ? 'CLOUD_SYNC'
+            : 'GOOGLE_DRIVE_ONLY',
+        driveEmail: row.drive_email ? String(row.drive_email) : null,
+        driveFolderId: row.drive_folder_id ? String(row.drive_folder_id) : null,
+        driveFolderName: row.drive_folder_name ? String(row.drive_folder_name) : defaultFolderName,
+        driveAutoBackup: Number(row.drive_auto_backup ?? 1) !== 0,
+        lastDriveBackupAt: row.last_drive_backup_at ? String(row.last_drive_backup_at) : null,
+      },
+    });
+  }
+);
+
+apiRouter.patch(
+  '/org-backup/storage-settings',
+  requireRole(['NGO_ADMIN', 'DIRECTOR']),
+  (req: AuthedRequest, res) => {
+    const orgId = req.authUser!.organizationId;
+    if (!orgId) {
+      res.status(403).json({ error: 'Organization context missing' });
+      return;
+    }
+
+    const b = req.body ?? {};
+    const existing = db
+      .prepare(
+        `SELECT name, storage_mode, drive_email, drive_folder_id, drive_folder_name,
+                drive_auto_backup, last_drive_backup_at
+         FROM organizations WHERE id = ?`
+      )
+      .get(orgId) as Record<string, unknown> | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Organization not found' });
+      return;
+    }
+
+    const storageMode =
+      b.storageMode === 'CLOUD_SYNC'
+        ? 'CLOUD_SYNC'
+        : b.storageMode === 'GOOGLE_DRIVE_ONLY'
+        ? 'GOOGLE_DRIVE_ONLY'
+        : String(existing.storage_mode ?? 'GOOGLE_DRIVE_ONLY');
+
+    const driveEmail =
+      b.driveEmail !== undefined
+        ? b.driveEmail
+          ? String(b.driveEmail).trim().toLowerCase().slice(0, 160)
+          : null
+        : existing.drive_email
+        ? String(existing.drive_email)
+        : null;
+
+    const driveFolderId =
+      b.driveFolderId !== undefined
+        ? b.driveFolderId
+          ? String(b.driveFolderId).trim().slice(0, 160)
+          : null
+        : existing.drive_folder_id
+        ? String(existing.drive_folder_id)
+        : null;
+
+    const driveFolderName =
+      b.driveFolderName !== undefined
+        ? b.driveFolderName
+          ? String(b.driveFolderName).trim().slice(0, 120)
+          : null
+        : existing.drive_folder_name
+        ? String(existing.drive_folder_name)
+        : `ImpactMIS Backup — ${String(existing.name ?? 'NGO')}`.slice(0, 100);
+
+    const driveAutoBackup =
+      typeof b.driveAutoBackup === 'boolean'
+        ? b.driveAutoBackup
+          ? 1
+          : 0
+        : Number(existing.drive_auto_backup ?? 1);
+
+    const lastDriveBackupAt =
+      b.lastDriveBackupAt !== undefined
+        ? b.lastDriveBackupAt
+          ? String(b.lastDriveBackupAt).trim().slice(0, 60)
+          : null
+        : existing.last_drive_backup_at
+        ? String(existing.last_drive_backup_at)
+        : null;
+
+    db.prepare(
+      `UPDATE organizations
+       SET storage_mode = ?,
+           drive_email = ?,
+           drive_folder_id = ?,
+           drive_folder_name = ?,
+           drive_auto_backup = ?,
+           last_drive_backup_at = ?
+       WHERE id = ?`
+    ).run(
+      storageMode,
+      driveEmail,
+      driveFolderId,
+      driveFolderName,
+      driveAutoBackup,
+      lastDriveBackupAt,
+      orgId
+    );
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'DRIVE_STORAGE_SETTINGS_UPDATED', 'Organization', ?, ?, ?)`
+    ).run(
+      uid('aud'),
+      orgId,
+      req.authUser!.id,
+      orgId,
+      JSON.stringify({ storageMode, driveEmail, driveFolderName, driveAutoBackup: Boolean(driveAutoBackup) }),
+      new Date().toISOString()
+    );
+
+    res.json({
+      ok: true,
+      settings: {
+        organizationId: orgId,
+        storageMode,
+        driveEmail,
+        driveFolderId,
+        driveFolderName,
+        driveAutoBackup: Boolean(driveAutoBackup),
+        lastDriveBackupAt,
+      },
+    });
+  }
+);
+
+apiRouter.get(
+  '/org-backup/export',
+  requireRole(['NGO_ADMIN', 'DIRECTOR']),
+  (req: AuthedRequest, res) => {
+    const orgId = req.authUser!.organizationId;
+    if (!orgId) {
+      res.status(403).json({ error: 'Organization context missing' });
+      return;
+    }
+
+    try {
+      const bundle = exportOrganizationBackup(db, orgId);
+      res.json({ ok: true, backup: bundle });
+    } catch (err) {
+      console.error('NGO backup export failed:', err);
+      res.status(500).json({ error: 'Failed to export NGO backup' });
+    }
+  }
+);
+
+apiRouter.post(
+  '/org-backup/restore',
+  requireRole(['NGO_ADMIN', 'DIRECTOR']),
+  (req: AuthedRequest, res) => {
+    const orgId = req.authUser!.organizationId;
+    if (!orgId) {
+      res.status(403).json({ error: 'Organization context missing' });
+      return;
+    }
+
+    const backupObj = req.body?.backup && typeof req.body.backup === 'object' ? req.body.backup : req.body;
+    const rawChunks = backupObj?.chunks;
+
+    if (!Array.isArray(rawChunks) || rawChunks.length === 0) {
+      res.status(400).json({ error: 'Valid NGO backup file containing chunks array is required.' });
+      return;
+    }
+    if (rawChunks.length > 500) {
+      res.status(400).json({ error: 'Too many backup chunks in single restore request (max 500).' });
+      return;
+    }
+    if (backupObj?.organizationId && String(backupObj.organizationId) !== orgId) {
+      res.status(403).json({
+        error: 'This backup belongs to a different NGO workspace and cannot be restored here.',
+      });
+      return;
+    }
+
+    try {
+      const result = restoreOrganizationBackup(db, orgId, rawChunks);
+      db.prepare(
+        `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+         VALUES (?, ?, ?, 'DRIVE_BACKUP_RESTORED', 'Organization', ?, ?, ?)`
+      ).run(
+        uid('aud'),
+        orgId,
+        req.authUser!.id,
+        orgId,
+        JSON.stringify({
+          restoredRows: result.restoredRows,
+          tablesRestored: result.tablesRestored,
+          rejectedCrossTenantRows: result.rejectedCrossTenantRows,
+        }),
+        new Date().toISOString()
+      );
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      console.error('NGO backup restore failed:', err);
+      res.status(500).json({ error: 'Failed to restore NGO backup' });
+    }
+  }
+);
+
+apiRouter.get('/cloudsql/workspace', requireFirebaseAuth, async (req: AuthRequest, res) => {
+  try {
+    const fbUser = req.user!;
+    await getOrCreateCloudUser(fbUser.uid, fbUser.email ?? '', fbUser.name ?? null);
+    const snap = await loadWorkspaceSnapshotFromPg('primary');
+    if (!snap?.chunksJson) {
+      res.json({ ok: true, restoredRows: 0, totalRows: 0, updatedAt: null });
+      return;
+    }
+    const parsed = JSON.parse(snap.chunksJson);
+    const result = Array.isArray(parsed)
+      ? restoreWorkspaceChunks(db, parsed)
+      : { restoredRows: 0, tablesRestored: 0 };
+    res.json({
+      ok: true,
+      restoredRows: result.restoredRows,
+      totalRows: snap.totalRows,
+      updatedAt: snap.updatedAt,
+    });
+  } catch (error: unknown) {
+    console.error('Cloud SQL workspace load failed:', error);
+    const message = error instanceof Error ? error.message : 'Failed to load workspace';
+    res.status(500).json({ error: message });
+  }
+});
+
+apiRouter.post('/cloudsql/workspace/sync', requireFirebaseAuth, async (req: AuthRequest, res) => {
+  try {
+    const fbUser = req.user!;
+    const cloudUser = await getOrCreateCloudUser(
+      fbUser.uid,
+      fbUser.email ?? '',
+      fbUser.name ?? null
+    );
+    const { chunks, totalRows } = exportWorkspaceChunks(db);
+    await saveWorkspaceSnapshotToPg(
+      JSON.stringify(chunks),
+      totalRows,
+      cloudUser?.id ?? null,
+      'primary'
+    );
+    res.json({ ok: true, chunkCount: chunks.length, totalRows });
+  } catch (error: unknown) {
+    console.error('Cloud SQL workspace sync failed:', error);
+    const message = error instanceof Error ? error.message : 'Failed to sync workspace';
+    res.status(500).json({ error: message });
+  }
+});
+
+apiRouter.get('/cloudsql/finance', requireFirebaseAuth, async (req: AuthRequest, res) => {
+  try {
+    const fbUser = req.user!;
+    await getOrCreateCloudUser(fbUser.uid, fbUser.email ?? '', fbUser.name ?? null);
+    const orgId = typeof req.query.organizationId === 'string' ? req.query.organizationId : undefined;
+    const [entries, ucBudgetHeads] = await Promise.all([
+      listFinanceEntriesFromPg(orgId),
+      listUcBudgetHeadsFromPg(orgId),
+    ]);
+    res.json({ ok: true, entries, ucBudgetHeads });
+  } catch (error: unknown) {
+    console.error('Cloud SQL finance query failed:', error);
+    const message = error instanceof Error ? error.message : 'Failed to load finance data';
+    res.status(500).json({ error: message });
+  }
+});
 
 apiRouter.patch(
   '/tenants/:id',

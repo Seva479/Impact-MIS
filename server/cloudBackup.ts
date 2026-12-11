@@ -54,6 +54,12 @@ const TABLE_COLUMNS: Record<BackupTableName, readonly string[]> = {
     'subscription_tier',
     'logo_url',
     'photo_url',
+    'storage_mode',
+    'drive_email',
+    'drive_folder_id',
+    'drive_folder_name',
+    'drive_auto_backup',
+    'last_drive_backup_at',
     'created_at',
   ],
   users: [
@@ -302,15 +308,51 @@ function getExistingColumns(db: DatabaseSync, tableName: BackupTableName): Set<s
 }
 
 /**
- * Exports all NGO workspace SQLite tables into bounded, Firestore-safe chunks
- * grouped by (ngoId, tableName) with native Map rows.
+ * Returns true if the specified organization has enabled private Google Drive storage
+ * (`storage_mode = 'GOOGLE_DRIVE_ONLY'`), meaning its records must NOT be synced to
+ * central Firebase Firestore or Cloud SQL.
  */
-export function exportWorkspaceChunks(db: DatabaseSync): {
+export function isOrgPrivateDriveOnly(db: DatabaseSync, orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  const orgCols = getExistingColumns(db, 'organizations');
+  if (!orgCols.has('storage_mode')) return false;
+  const row = db
+    .prepare(`SELECT storage_mode FROM organizations WHERE id = ?`)
+    .get(orgId) as { storage_mode?: string } | undefined;
+  return String(row?.storage_mode ?? '').toUpperCase() === 'GOOGLE_DRIVE_ONLY';
+}
+
+function getPrivateDriveOrgIds(db: DatabaseSync): Set<string> {
+  const orgCols = getExistingColumns(db, 'organizations');
+  if (!orgCols.has('storage_mode')) return new Set<string>();
+  const rows = db
+    .prepare(`SELECT id FROM organizations WHERE UPPER(COALESCE(storage_mode, '')) = 'GOOGLE_DRIVE_ONLY'`)
+    .all() as { id: string }[];
+  return new Set(rows.map((r) => String(r.id)));
+}
+
+/**
+ * Exports NGO workspace SQLite tables into bounded, Firestore-safe chunks
+ * grouped by (ngoId, tableName).
+ *
+ * By default (`excludePrivateDriveOrgs = true`), any NGO with `storage_mode = 'GOOGLE_DRIVE_ONLY'`
+ * is excluded so its operational data is NOT collected in central Firebase / Cloud SQL.
+ */
+export function exportWorkspaceChunks(
+  db: DatabaseSync,
+  options: { onlyOrgId?: string; excludePrivateDriveOrgs?: boolean } = {}
+): {
   chunks: WorkspaceBackupChunk[];
   totalRows: number;
 } {
   const chunks: WorkspaceBackupChunk[] = [];
   let totalRows = 0;
+
+  const onlyOrgId = options.onlyOrgId ?? null;
+  const privateOrgIds =
+    onlyOrgId || options.excludePrivateDriveOrgs === false
+      ? new Set<string>()
+      : getPrivateDriveOrgIds(db);
 
   // Map form_id -> organization_id so form_fields can be grouped by NGO
   const formOrgMap = new Map<string, string>();
@@ -347,6 +389,8 @@ export function exportWorkspaceChunks(db: DatabaseSync): {
         ngoId = String(raw.organization_id ?? '');
       }
       if (!ngoId) continue;
+      if (onlyOrgId && ngoId !== onlyOrgId) continue;
+      if (privateOrgIds.has(ngoId)) continue;
 
       const cleanRow: Record<string, string | number | boolean | null> = {};
       for (const col of cols) {
@@ -554,3 +598,134 @@ export function restoreWorkspaceChunks(
     tablesRestored: Array.from(touchedTables),
   };
 }
+
+export interface OrganizationBackupBundle {
+  format: 'impactmis-ngo-backup-v1';
+  exportedAt: string;
+  organizationId: string;
+  organizationName: string;
+  organizationSlug: string;
+  totalRows: number;
+  tableCounts: Record<string, number>;
+  chunks: WorkspaceBackupChunk[];
+}
+
+/**
+ * Exports ONLY a single NGO organization's workspace records for saving to that NGO Admin's
+ * personal Google Drive or local backup file.
+ */
+export function exportOrganizationBackup(
+  db: DatabaseSync,
+  orgId: string
+): OrganizationBackupBundle {
+  const org = db
+    .prepare(`SELECT id, name, slug FROM organizations WHERE id = ?`)
+    .get(orgId) as { id: string; name: string; slug: string } | undefined;
+
+  const { chunks, totalRows } = exportWorkspaceChunks(db, {
+    onlyOrgId: orgId,
+    excludePrivateDriveOrgs: false,
+  });
+
+  const tableCounts: Record<string, number> = {};
+  for (const c of chunks) {
+    tableCounts[c.tableName] = (tableCounts[c.tableName] ?? 0) + c.rowCount;
+  }
+
+  return {
+    format: 'impactmis-ngo-backup-v1',
+    exportedAt: new Date().toISOString(),
+    organizationId: orgId,
+    organizationName: org?.name ?? 'NGO Workspace',
+    organizationSlug: org?.slug ?? sanitizeDocIdPart(orgId),
+    totalRows,
+    tableCounts,
+    chunks,
+  };
+}
+
+/**
+ * Restores a single-NGO backup strictly scoped to `orgId`.
+ * Any rows belonging to another organization are stripped and ignored to prevent cross-tenant writes.
+ */
+export function restoreOrganizationBackup(
+  db: DatabaseSync,
+  orgId: string,
+  rawChunks: unknown[]
+): {
+  restoredRows: number;
+  tablesRestored: string[];
+  rejectedCrossTenantRows: number;
+} {
+  let rejectedCrossTenantRows = 0;
+
+  // Collect allowed form_ids owned by this org from existing DB + incoming form_templates chunks
+  const allowedFormIds = new Set<string>(
+    (
+      db
+        .prepare(`SELECT id FROM form_templates WHERE organization_id = ?`)
+        .all(orgId) as { id: string }[]
+    ).map((r) => String(r.id))
+  );
+
+  for (const item of rawChunks) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    if (String(obj.tableName ?? '') !== 'form_templates' || !Array.isArray(obj.rows)) continue;
+    for (const r of obj.rows) {
+      if (
+        r &&
+        typeof r === 'object' &&
+        String((r as Record<string, unknown>).organization_id ?? '') === orgId &&
+        (r as Record<string, unknown>).id
+      ) {
+        allowedFormIds.add(String((r as Record<string, unknown>).id));
+      }
+    }
+  }
+
+  const scopedChunks: WorkspaceBackupChunk[] = [];
+  for (const item of rawChunks.slice(0, 500)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const tableName = String(obj.tableName ?? '');
+    if (!ALLOWED_TABLE_SET.has(tableName) || !Array.isArray(obj.rows)) continue;
+
+    const filteredRows: Record<string, string | number | boolean | null>[] = [];
+    for (const rawRow of obj.rows) {
+      if (!rawRow || typeof rawRow !== 'object') continue;
+      const rec = rawRow as Record<string, string | number | boolean | null>;
+      let belongsToOrg = false;
+      if (tableName === 'organizations') {
+        belongsToOrg = String(rec.id ?? '') === orgId;
+      } else if (tableName === 'form_fields') {
+        belongsToOrg = allowedFormIds.has(String(rec.form_id ?? ''));
+      } else {
+        belongsToOrg = String(rec.organization_id ?? '') === orgId;
+      }
+      if (belongsToOrg) {
+        filteredRows.push(rec);
+      } else {
+        rejectedCrossTenantRows++;
+      }
+    }
+
+    if (filteredRows.length > 0) {
+      scopedChunks.push({
+        id: String(obj.id ?? ''),
+        ngoId: sanitizeDocIdPart(orgId),
+        tableName: tableName as BackupTableName,
+        chunkIndex: Number(obj.chunkIndex ?? 0),
+        rowCount: filteredRows.length,
+        rows: filteredRows,
+      });
+    }
+  }
+
+  const result = restoreWorkspaceChunks(db, scopedChunks);
+  return {
+    ...result,
+    rejectedCrossTenantRows,
+  };
+}
+

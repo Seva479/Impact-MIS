@@ -8,6 +8,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
+import { GoogleDriveBackupPanel } from './GoogleDriveBackupPanel';
 
 export interface NgoBrandingPatch {
   organizationName?: string;
@@ -218,6 +219,9 @@ export const NgoProfileView: React.FC<{
           {savedNotice}
         </div>
       )}
+
+      {/* Private Google Drive Storage & Backup Settings */}
+      <GoogleDriveBackupPanel />
 
       {/* NGO Logo & Featured Photo Upload Card */}
       <div className="rounded-2xl border border-emerald-100 bg-white p-6 shadow-sm space-y-4">

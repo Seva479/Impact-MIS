@@ -170,3 +170,89 @@ test('locked: placeholder users are never exported and real credentials overwrit
   assert.equal(upgraded.password_hash, realHash);
 });
 
+test('GOOGLE_DRIVE_ONLY organizations are strictly excluded from central Firebase/Cloud sync while single-NGO Drive backup/restore enforces tenant isolation', async () => {
+  const { exportOrganizationBackup, restoreOrganizationBackup, isOrgPrivateDriveOnly } = await import(
+    './cloudBackup.ts'
+  );
+  const now = '2026-12-11T00:00:00.000Z';
+  const pwHash = hashPassword('DrivePass#2026');
+
+  const sourceDb = new DatabaseSync(':memory:');
+  createTestSchema(sourceDb);
+  sourceDb.exec(`ALTER TABLE organizations ADD COLUMN storage_mode TEXT NOT NULL DEFAULT 'GOOGLE_DRIVE_ONLY'`);
+
+  // Org A: Private Google Drive Only
+  sourceDb
+    .prepare(
+      `INSERT INTO organizations (id, name, slug, email, storage_mode, created_at)
+       VALUES ('org_private', 'Private Drive NGO', 'private-ngo', 'admin@private.org', 'GOOGLE_DRIVE_ONLY', ?)`
+    )
+    .run(now);
+  sourceDb
+    .prepare(
+      `INSERT INTO users (id, organization_id, email, password_hash, full_name, role, is_reporting_officer, created_at)
+       VALUES ('usr_priv', 'org_private', 'admin@private.org', ?, 'Private Admin', 'NGO_ADMIN', 1, ?)`
+    )
+    .run(pwHash, now);
+  sourceDb
+    .prepare(
+      `INSERT INTO projects (id, organization_id, code, name, start_date, total_budget, created_at)
+       VALUES ('prj_priv', 'org_private', 'PRIV-01', 'Private Soil Program', '2026-01-01', 200000, ?)`
+    )
+    .run(now);
+
+  // Org B: Cloud Sync Enabled
+  sourceDb
+    .prepare(
+      `INSERT INTO organizations (id, name, slug, email, storage_mode, created_at)
+       VALUES ('org_cloud', 'Cloud NGO', 'cloud-ngo', 'admin@cloud.org', 'CLOUD_SYNC', ?)`
+    )
+    .run(now);
+  sourceDb
+    .prepare(
+      `INSERT INTO projects (id, organization_id, code, name, start_date, total_budget, created_at)
+       VALUES ('prj_cloud', 'org_cloud', 'CLD-01', 'Cloud Water Program', '2026-01-01', 300000, ?)`
+    )
+    .run(now);
+
+  assert.equal(isOrgPrivateDriveOnly(sourceDb, 'org_private'), true);
+  assert.equal(isOrgPrivateDriveOnly(sourceDb, 'org_cloud'), false);
+
+  // 1. Central Firebase / Cloud SQL export MUST NOT contain any rows from org_private
+  const centralExport = exportWorkspaceChunks(sourceDb);
+  const centralNgoIds = new Set(centralExport.chunks.map((c) => c.ngoId));
+  assert.equal(centralNgoIds.has('org_private'), false);
+  assert.equal(centralNgoIds.has('org_cloud'), true);
+
+  // 2. Single-NGO export for org_private exports ONLY org_private rows
+  const privBundle = exportOrganizationBackup(sourceDb, 'org_private');
+  assert.equal(privBundle.organizationId, 'org_private');
+  assert.equal(privBundle.totalRows, 3); // org + user + project
+  assert.ok(privBundle.chunks.every((c) => c.ngoId === 'org_private'));
+
+  // 3. Restoring a tampered payload containing cross-tenant rows into org_private rejects other org rows
+  const targetDb = new DatabaseSync(':memory:');
+  createTestSchema(targetDb);
+  targetDb.exec(`ALTER TABLE organizations ADD COLUMN storage_mode TEXT NOT NULL DEFAULT 'GOOGLE_DRIVE_ONLY'`);
+  targetDb
+    .prepare(
+      `INSERT INTO organizations (id, name, slug, email, storage_mode, created_at)
+       VALUES ('org_private', 'Private Drive NGO', 'private-ngo', 'admin@private.org', 'GOOGLE_DRIVE_ONLY', ?)`
+    )
+    .run(now);
+
+  const mixedChunks = [
+    ...privBundle.chunks,
+    ...exportOrganizationBackup(sourceDb, 'org_cloud').chunks,
+  ];
+  const restoreRes = restoreOrganizationBackup(targetDb, 'org_private', mixedChunks);
+  assert.equal(restoreRes.restoredRows, 2); // usr_priv + prj_priv (org_private already exists)
+  assert.equal(restoreRes.rejectedCrossTenantRows, 2); // org_cloud + prj_cloud rejected!
+
+  const cloudProjectCount = targetDb
+    .prepare(`SELECT COUNT(*) AS cnt FROM projects WHERE organization_id = 'org_cloud'`)
+    .get() as { cnt: number };
+  assert.equal(cloudProjectCount.cnt, 0);
+});
+
+

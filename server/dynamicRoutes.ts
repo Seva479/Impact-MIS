@@ -5,6 +5,7 @@ import type { Router } from 'express';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type { AuthedRequest } from './auth.ts';
 import { assertStaffAreaAccess, db, getUserScopeFilter, uid } from './db.ts';
+import { isOrgPrivateDriveOnly } from './cloudBackup.ts';
 import {
   buildCustomFormAutoAnalytics,
   buildFieldActivityFormSchema,
@@ -19,6 +20,11 @@ import {
   classifyUcCategory,
   type UcCategoryKey,
 } from '../src/utils/ucExcelGenerator.ts';
+import {
+  deleteUcBudgetHeadFromPg,
+  upsertFinanceEntryToPg,
+  upsertUcBudgetHeadToPg,
+} from '../src/db/cloudStore.ts';
 
 const VALID_UC_CATEGORY_KEYS = new Set<UcCategoryKey>(UC_CATEGORIES.map((c) => c.key));
 
@@ -1037,7 +1043,7 @@ export function registerDynamicModuleRoutes(
       .all(orgId);
     const approvers = db
       .prepare(
-        `SELECT id, full_name AS fullName, role
+        `SELECT id, full_name AS fullName, email, role
          FROM users
          WHERE organization_id = ? AND is_active = 1
            AND role IN ('NGO_ADMIN', 'DIRECTOR', 'FINANCE_HEAD', 'PROGRAM_MANAGER')
@@ -1146,6 +1152,15 @@ export function registerDynamicModuleRoutes(
        VALUES (?, ?, ?, 'UC_BUDGET_HEAD_SAVED', 'UcBudgetHead', ?, ?, ?)`
     ).run(uid('aud'), orgId, user.id, headId, JSON.stringify({ name, ucCategory: rawUcCategory }), now);
 
+    if (!isOrgPrivateDriveOnly(db, orgId)) {
+      void upsertUcBudgetHeadToPg({
+        externalId: headId,
+        organizationId: orgId,
+        name,
+        ucCategory: rawUcCategory,
+      }).catch((err) => console.error('PG UC head mirror failed:', err));
+    }
+
     res.status(201).json({ id: headId, name, ucCategory: rawUcCategory });
   });
 
@@ -1168,6 +1183,10 @@ export function registerDynamicModuleRoutes(
       `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
        VALUES (?, ?, ?, 'UC_BUDGET_HEAD_DELETED', 'UcBudgetHead', ?, ?, ?)`
     ).run(uid('aud'), orgId, user.id, id, JSON.stringify({ name: existing.name }), new Date().toISOString());
+
+    void deleteUcBudgetHeadFromPg(id).catch((err) =>
+      console.error('PG UC head delete mirror failed:', err)
+    );
 
     res.json({ ok: true, id });
   });
@@ -1305,20 +1324,43 @@ export function registerDynamicModuleRoutes(
       now
     );
 
+    if (!isOrgPrivateDriveOnly(db, orgId)) {
+      void upsertFinanceEntryToPg({
+        externalId: id,
+        organizationId: orgId,
+        entryType,
+        projectId,
+        grantId,
+        ucCategory,
+        budgetHead,
+        voucherNumber: voucherNumber || null,
+        transactionDate,
+        amount,
+        paymentMode,
+        vendorOrDonor,
+        status,
+        remarks: description,
+      }).catch((err) => console.error('PG finance entry mirror failed:', err));
+    }
+
     res.status(201).json({ id, type: entryType, ucCategory, receiptUrl });
   });
 
   apiRouter.post('/finance/expenditures/bulk-import', requireFinanceAccess, (req: AuthedRequest, res) => {
     const user = req.authUser!;
     const orgId = user.organizationId!;
-    const rawRows = req.body?.rows;
+    const rawGrantRows = Array.isArray(req.body?.grantRows) ? req.body.grantRows : [];
+    const rawRows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+    const rawApprovalUpdates = Array.isArray(req.body?.approvalUpdates) ? req.body.approvalUpdates : [];
 
-    if (!Array.isArray(rawRows) || rawRows.length === 0) {
-      res.status(400).json({ error: 'At least one finance row is required for bulk upload.' });
+    if (rawGrantRows.length === 0 && rawRows.length === 0 && rawApprovalUpdates.length === 0) {
+      res.status(400).json({
+        error: 'At least one Grant Master, Finance Entry, or Ledger Approval row is required.',
+      });
       return;
     }
-    if (rawRows.length > 1000) {
-      res.status(400).json({ error: 'Maximum 1,000 finance rows can be uploaded at once.' });
+    if (rawGrantRows.length > 500 || rawRows.length > 1000 || rawApprovalUpdates.length > 1000) {
+      res.status(400).json({ error: 'Upload row limit exceeded (max 500 grants / 1,000 entries).' });
       return;
     }
 
@@ -1339,9 +1381,19 @@ export function registerDynamicModuleRoutes(
       district_id: string | null;
       village_id: string | null;
     }[];
+    const orgDistricts = db
+      .prepare(`SELECT id, name FROM districts WHERE organization_id = ?`)
+      .all(orgId) as { id: string; name: string }[];
     const orgVillages = db
       .prepare(`SELECT id, name, district_id FROM villages WHERE organization_id = ?`)
       .all(orgId) as { id: string; name: string; district_id: string }[];
+    const orgApprovers = db
+      .prepare(
+        `SELECT id, LOWER(TRIM(email)) AS email, full_name AS fullName
+         FROM users
+         WHERE organization_id = ? AND is_active = 1`
+      )
+      .all(orgId) as { id: string; email: string; fullName: string }[];
     const savedHeadRows = db
       .prepare(`SELECT name, uc_category AS ucCategory FROM uc_budget_heads WHERE organization_id = ?`)
       .all(orgId) as { name: string; ucCategory: UcCategoryKey }[];
@@ -1350,11 +1402,21 @@ export function registerDynamicModuleRoutes(
     const projectByName = new Map(orgProjects.map((p) => [p.name.trim().toLowerCase(), p]));
     const projectById = new Map(orgProjects.map((p) => [p.id, p]));
     const grantByName = new Map(orgGrants.map((g) => [g.name.trim().toLowerCase(), g]));
+    const districtByName = new Map(orgDistricts.map((d) => [d.name.trim().toLowerCase(), d]));
     const villageByName = new Map(orgVillages.map((v) => [v.name.trim().toLowerCase(), v]));
+    const approverByEmail = new Map(orgApprovers.map((a) => [a.email, a.id]));
     const savedHeadMap = new Map(savedHeadRows.map((h) => [h.name.trim().toLowerCase(), h.ucCategory]));
 
     const allowedModes = new Set(['NEFT_RTGS', 'PFMS', 'UPI', 'CHEQUE', 'CASH']);
     const allowedStatuses = new Set(['DRAFT', 'SUBMITTED', 'APPROVED', 'PAID']);
+    const allowedApprovalStatuses = new Set(['DRAFT', 'SUBMITTED', 'APPROVED', 'PAID', 'REJECTED']);
+
+    const insertGrantStmt = db.prepare(
+      `INSERT INTO grants (
+         id, organization_id, name, donor_name, budget_head, fund_type, sanctioned_amount,
+         period_start, period_end, project_id, district_id, village_id, status, created_by_id, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
 
     const insertStmt = db.prepare(
       `INSERT INTO financial_transactions (
@@ -1364,13 +1426,155 @@ export function registerDynamicModuleRoutes(
        ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?)`
     );
 
-    const errors: { rowNumber: number; message: string }[] = [];
+    const errors: { sheetName?: string; rowNumber: number; message: string }[] = [];
+    let grantsImportedCount = 0;
     let importedCount = 0;
+    let approvalsUpdatedCount = 0;
     let totalAmount = 0;
     const now = new Date().toISOString();
 
+    const findProject = (projectRef: string) => {
+      if (!projectRef) return undefined;
+      const pKey = projectRef.toLowerCase();
+      return (
+        projectByCode.get(pKey) ??
+        projectByName.get(pKey) ??
+        orgProjects.find(
+          (p) =>
+            p.code.toLowerCase() === pKey ||
+            p.name.toLowerCase().includes(pKey) ||
+            `${p.code} — ${p.name}`.toLowerCase() === pKey
+        )
+      );
+    };
+
     db.exec('BEGIN');
     try {
+      // 1. Grant Master Config rows
+      for (let i = 0; i < rawGrantRows.length; i++) {
+        const g = (rawGrantRows[i] ?? {}) as Record<string, unknown>;
+        const rowNumber =
+          typeof g.rowNumber === 'number' && Number.isInteger(g.rowNumber) ? g.rowNumber : i + 2;
+
+        const name = String(g.name ?? '').trim().slice(0, 180);
+        const donorName = String(g.donorName ?? '').trim().slice(0, 180);
+        const budgetHead = String(g.budgetHead ?? '').trim().slice(0, 160);
+        const fundType: FundType =
+          String(g.fundType ?? '').trim().toUpperCase() === 'UNRESTRICTED'
+            ? 'UNRESTRICTED'
+            : 'RESTRICTED';
+        const sanctionedAmount = Number(g.sanctionedAmount);
+        const periodStart = String(g.periodStart ?? '').trim();
+        const periodEnd = String(g.periodEnd ?? '').trim();
+        const projectRef = String(g.projectCodeOrName ?? '').trim().slice(0, 160);
+        const districtRef = String(g.districtName ?? '').trim().slice(0, 120);
+        const villageRef = String(g.villageName ?? '').trim().slice(0, 120);
+        const grantStatus =
+          String(g.status ?? '').trim().toUpperCase() === 'CLOSED' ? 'CLOSED' : 'ACTIVE';
+
+        if (!name || !donorName || !budgetHead) {
+          errors.push({
+            sheetName: '1_Grant_Master_Config',
+            rowNumber,
+            message: 'Grant Name, Donor Name, and Budget Head are required.',
+          });
+          continue;
+        }
+        if (!Number.isFinite(sanctionedAmount) || sanctionedAmount <= 0 || sanctionedAmount > 1_000_000_000_000) {
+          errors.push({
+            sheetName: '1_Grant_Master_Config',
+            rowNumber,
+            message: 'Sanctioned Amount must be a positive number.',
+          });
+          continue;
+        }
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(periodStart) || !/^\d{4}-\d{2}-\d{2}$/.test(periodEnd)) {
+          errors.push({
+            sheetName: '1_Grant_Master_Config',
+            rowNumber,
+            message: 'Valid Period Start and Period End dates are required.',
+          });
+          continue;
+        }
+        const matchedProject = findProject(projectRef);
+        if (!matchedProject) {
+          errors.push({
+            sheetName: '1_Grant_Master_Config',
+            rowNumber,
+            message: `Project "${projectRef}" not found. Check 4_Reference_Lists for exact Project Code.`,
+          });
+          continue;
+        }
+
+        // Skip inserting duplicate grant name if already configured in this org
+        const existingGrant = grantByName.get(name.toLowerCase());
+        if (existingGrant) {
+          continue;
+        }
+
+        let resolvedDistrictId: string | null = null;
+        let resolvedVillageId: string | null = null;
+        if (districtRef) {
+          const dRow =
+            districtByName.get(districtRef.toLowerCase()) ??
+            orgDistricts.find((d) => d.name.toLowerCase().includes(districtRef.toLowerCase()));
+          if (dRow) resolvedDistrictId = dRow.id;
+        }
+        if (villageRef) {
+          const vRow =
+            villageByName.get(villageRef.toLowerCase()) ??
+            orgVillages.find((v) => v.name.toLowerCase().includes(villageRef.toLowerCase()));
+          if (vRow) {
+            resolvedVillageId = vRow.id;
+            resolvedDistrictId = vRow.district_id;
+          }
+        }
+
+        const grantId = uid('grt');
+        insertGrantStmt.run(
+          grantId,
+          orgId,
+          name,
+          donorName,
+          budgetHead,
+          fundType,
+          Math.round(sanctionedAmount * 100) / 100,
+          periodStart,
+          periodEnd,
+          matchedProject.id,
+          resolvedDistrictId,
+          resolvedVillageId,
+          grantStatus,
+          user.id,
+          now
+        );
+
+        const createdGrant = {
+          id: grantId,
+          name,
+          budget_head: budgetHead,
+          fund_type: fundType,
+          project_id: matchedProject.id,
+          district_id: resolvedDistrictId,
+          village_id: resolvedVillageId,
+        };
+        orgGrants.push(createdGrant);
+        grantByName.set(name.toLowerCase(), createdGrant);
+
+        // Also register custom UC budget head mapping if supplied
+        const ucCategory = resolveUcCategory(g.ucCategory, budgetHead, savedHeadMap);
+        if (!savedHeadMap.has(budgetHead.toLowerCase())) {
+          db.prepare(
+            `INSERT OR IGNORE INTO uc_budget_heads (id, organization_id, name, uc_category, created_at)
+             VALUES (?, ?, ?, ?, ?)`
+          ).run(uid('ubh'), orgId, budgetHead, ucCategory, now);
+          savedHeadMap.set(budgetHead.toLowerCase(), ucCategory);
+        }
+
+        grantsImportedCount++;
+      }
+
+      // 2. Finance Entries (EXPENDITURE / FUND_GRANT / INCOME)
       for (let i = 0; i < rawRows.length; i++) {
         const r = (rawRows[i] ?? {}) as Record<string, unknown>;
         const rowNumber =
@@ -1391,18 +1595,27 @@ export function registerDynamicModuleRoutes(
         const vendorOrDonor = String(r.vendorOrDonor ?? '').trim().slice(0, 180) || null;
         const rawStatus = String(r.status ?? 'SUBMITTED').trim().toUpperCase();
         const status = allowedStatuses.has(rawStatus) ? rawStatus : 'SUBMITTED';
+        const approverEmail = String(r.approverEmail ?? '').trim().toLowerCase();
         const description = String(r.remarks ?? r.description ?? '').trim().slice(0, 500) || null;
 
         if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000_000_000) {
-          errors.push({ rowNumber, message: 'Amount must be a positive number.' });
+          errors.push({
+            sheetName: '2_Finance_Entries_Ledger',
+            rowNumber,
+            message: 'Amount must be a positive number.',
+          });
           continue;
         }
         if (!/^\d{4}-\d{2}-\d{2}$/.test(transactionDate)) {
-          errors.push({ rowNumber, message: 'Transaction date must be a valid date.' });
+          errors.push({
+            sheetName: '2_Finance_Entries_Ledger',
+            rowNumber,
+            message: 'Transaction date must be a valid date.',
+          });
           continue;
         }
 
-        // Match optional grant strictly within caller's organization
+        // Match optional grant strictly within caller's organization (including grants just created above)
         let matchedGrant: (typeof orgGrants)[number] | undefined;
         if (grantRef) {
           const gKey = grantRef.toLowerCase();
@@ -1411,35 +1624,24 @@ export function registerDynamicModuleRoutes(
             orgGrants.find((g) => g.name.toLowerCase().includes(gKey));
           if (!matchedGrant) {
             errors.push({
+              sheetName: '2_Finance_Entries_Ledger',
               rowNumber,
-              message: `Grant "${grantRef}" not found in your organization.`,
+              message: `Grant "${grantRef}" not found. Add it in 1_Grant_Master_Config or check 4_Reference_Lists.`,
             });
             continue;
           }
         }
 
-        // Match project strictly within caller's organization (or derive from matched grant)
-        let matchedProject: (typeof orgProjects)[number] | undefined;
-        if (projectRef) {
-          const pKey = projectRef.toLowerCase();
-          matchedProject =
-            projectByCode.get(pKey) ??
-            projectByName.get(pKey) ??
-            orgProjects.find(
-              (p) =>
-                p.code.toLowerCase() === pKey ||
-                p.name.toLowerCase().includes(pKey) ||
-                `${p.code} — ${p.name}`.toLowerCase() === pKey
-            );
-        }
+        let matchedProject = findProject(projectRef);
         if (!matchedProject && matchedGrant) {
           matchedProject = projectById.get(matchedGrant.project_id);
         }
         if (!matchedProject) {
           errors.push({
+            sheetName: '2_Finance_Entries_Ledger',
             rowNumber,
             message: projectRef
-              ? `Project "${projectRef}" not found. Check Reference_Lists sheet for exact Project Code.`
+              ? `Project "${projectRef}" not found. Check 4_Reference_Lists sheet for exact Project Code.`
               : 'Project Code or Name is required.',
           });
           continue;
@@ -1447,7 +1649,11 @@ export function registerDynamicModuleRoutes(
 
         const budgetHead = rawBudgetHead || matchedGrant?.budget_head || '';
         if (!budgetHead) {
-          errors.push({ rowNumber, message: 'Budget Head is required.' });
+          errors.push({
+            sheetName: '2_Finance_Entries_Ledger',
+            rowNumber,
+            message: 'Budget Head is required.',
+          });
           continue;
         }
 
@@ -1470,7 +1676,11 @@ export function registerDynamicModuleRoutes(
           }
         }
 
-        const approverId = status === 'APPROVED' || status === 'PAID' ? user.id : null;
+        const matchedApproverId = approverEmail ? approverByEmail.get(approverEmail) ?? null : null;
+        const approverId =
+          status === 'APPROVED' || status === 'PAID'
+            ? matchedApproverId ?? user.id
+            : matchedApproverId;
         const roundedAmt = Math.round(amount * 100) / 100;
 
         insertStmt.run(
@@ -1500,7 +1710,61 @@ export function registerDynamicModuleRoutes(
         totalAmount += roundedAmt;
       }
 
-      if (importedCount > 0) {
+      // 3. Ledger & Approvals Batch Status Updates
+      for (let i = 0; i < rawApprovalUpdates.length; i++) {
+        const u = (rawApprovalUpdates[i] ?? {}) as Record<string, unknown>;
+        const rowNumber =
+          typeof u.rowNumber === 'number' && Number.isInteger(u.rowNumber) ? u.rowNumber : i + 2;
+        const voucherNumber = String(u.voucherNumber ?? '').trim().slice(0, 80);
+        const newStatus = String(u.status ?? '').trim().toUpperCase();
+        const approverEmail = String(u.approverEmail ?? '').trim().toLowerCase();
+        const remarks = String(u.remarks ?? '').trim().slice(0, 400);
+
+        if (!voucherNumber || !allowedApprovalStatuses.has(newStatus)) {
+          errors.push({
+            sheetName: '3_Ledger_Approvals_Update',
+            rowNumber,
+            message: 'Valid Voucher No and Approval Status are required.',
+          });
+          continue;
+        }
+
+        const existingTx = db
+          .prepare(
+            `SELECT id, description FROM financial_transactions
+             WHERE organization_id = ? AND LOWER(TRIM(voucher_number)) = LOWER(TRIM(?))
+             ORDER BY rowid DESC LIMIT 1`
+          )
+          .get(orgId, voucherNumber) as { id: string; description: string | null } | undefined;
+
+        if (!existingTx) {
+          errors.push({
+            sheetName: '3_Ledger_Approvals_Update',
+            rowNumber,
+            message: `Voucher "${voucherNumber}" not found in your NGO ledger.`,
+          });
+          continue;
+        }
+
+        const approverId =
+          (approverEmail ? approverByEmail.get(approverEmail) : null) ??
+          (newStatus === 'APPROVED' || newStatus === 'PAID' ? user.id : null);
+        const updatedDesc = remarks
+          ? existingTx.description
+            ? `${existingTx.description} | Approval: ${remarks}`.slice(0, 500)
+            : remarks
+          : existingTx.description;
+
+        db.prepare(
+          `UPDATE financial_transactions
+           SET status = ?, approved_by_id = COALESCE(?, approved_by_id), description = ?
+           WHERE id = ? AND organization_id = ?`
+        ).run(newStatus, approverId, updatedDesc, existingTx.id, orgId);
+
+        approvalsUpdatedCount++;
+      }
+
+      if (grantsImportedCount > 0 || importedCount > 0 || approvalsUpdatedCount > 0) {
         db.prepare(
           `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
            VALUES (?, ?, ?, 'EXPENDITURE_BULK_IMPORTED', 'FinancialTransaction', ?, ?, ?)`
@@ -1509,7 +1773,13 @@ export function registerDynamicModuleRoutes(
           orgId,
           user.id,
           orgId,
-          JSON.stringify({ importedCount, skippedCount: errors.length, totalAmount }),
+          JSON.stringify({
+            grantsImportedCount,
+            importedCount,
+            approvalsUpdatedCount,
+            skippedCount: errors.length,
+            totalAmount,
+          }),
           now
         );
       }
@@ -1522,7 +1792,9 @@ export function registerDynamicModuleRoutes(
 
     res.status(201).json({
       ok: true,
+      grantsImportedCount,
       importedCount,
+      approvalsUpdatedCount,
       skippedCount: errors.length,
       totalAmount: Math.round(totalAmount * 100) / 100,
       errors,
