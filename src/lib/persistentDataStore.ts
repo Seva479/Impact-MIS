@@ -1,12 +1,16 @@
 import type { AuthUser } from '../types/mis';
 
 /**
- * Decoupled Client-Side Persistent Data Vault (IndexedDB + localStorage).
+ * Decoupled Client-Side Persistent Data Vault (IndexedDB + localStorage + BroadcastChannel).
  *
  * CRITICAL INVARIANTS:
- * 1. User data is keyed by ownerId (userId or organizationId) and stored independently of auth tokens.
- * 2. Session expiry or Logout MUST NEVER call deletePersistentRecordExplicitly or clearAllUserDataExplicitly.
- * 3. Data is ONLY removed when a user explicitly clicks a Delete action.
+ * 1. All user/organization data is keyed by ownerId (`org:<orgId>` or `usr:<userId>`),
+ *    completely independent of auth tokens and login state.
+ * 2. Session expiry, Logout, or Re-login MUST NEVER call `deletePersistentRecordExplicitly`
+ *    or `clearAllUserDataExplicitly`.
+ * 3. An empty server response (e.g. after server restart) MUST NEVER overwrite non-empty local data.
+ * 4. When both local and server have records, they are merged by `id` + `updatedAt` (latest wins),
+ *    respecting only explicitly user-deleted IDs.
  */
 
 export const PERSISTENT_DB_NAME = 'ImpactMIS_PersistentVault';
@@ -14,6 +18,8 @@ export const PERSISTENT_DB_VERSION = 1;
 export const PERSISTENT_STORE_NAME = 'records';
 export const LAST_PROFILE_META_KEY = 'impactmis_last_profile_meta_v1';
 export const ACTIVE_OWNER_KEY = 'impactmis_active_data_owner_v1';
+export const FULL_SNAPSHOT_KEY = 'full_workspace_snapshot_v1';
+export const EXPLICIT_DELETIONS_KEY = 'explicit_deleted_ids_v1';
 
 export interface PersistentEnvelope<T = unknown> {
   storageKey: string;
@@ -29,6 +35,18 @@ export interface LastProfileMeta {
   savedAt: string;
 }
 
+export interface StoredWorkspaceSnapshot {
+  format: string;
+  exportedAt: string;
+  organizationId: string;
+  organizationName: string;
+  organizationSlug: string;
+  totalRows: number;
+  operationalRows: number;
+  tableCounts: Record<string, number>;
+  chunks: unknown[];
+}
+
 export interface PersistentStorageDriver {
   get<T>(storageKey: string): Promise<PersistentEnvelope<T> | null>;
   put<T>(envelope: PersistentEnvelope<T>): Promise<void>;
@@ -37,10 +55,39 @@ export interface PersistentStorageDriver {
   deleteAllByOwner(ownerId: string): Promise<number>;
 }
 
+const KNOWN_COLLECTION_KEYS = new Set([
+  'projects',
+  'activities',
+  'targets',
+  'indicators',
+  'districts',
+  'talukas',
+  'villages',
+  'grants',
+  'entries',
+  'transactions',
+  'ucBudgetHeads',
+  'forms',
+  'templates',
+  'submissions',
+  'dailyEntries',
+  'staff',
+  'users',
+  'widgets',
+  'reports',
+  'schedules',
+  'tenants',
+  'organizations',
+  'records',
+  'items',
+]);
+
+const NON_OPERATIONAL_TABLES = new Set(['organizations', 'users']);
+
 export function buildScopedStorageKey(ownerId: string, key: string): string {
   const cleanOwner = String(ownerId || 'anonymous').trim();
   const cleanKey = String(key || 'default').trim();
-  return `${cleanOwner}::${cleanKey}`;
+  return `impactmis_data_${cleanOwner}::${cleanKey}`;
 }
 
 export function getActiveDataOwnerId(user?: AuthUser | null): string {
@@ -71,9 +118,8 @@ export function setActiveDataOwnerId(user: AuthUser): string {
 }
 
 /**
- * Persists ONLY non-secret profile display metadata so the app can hydrate a Read-Only view
- * with the "Session expired. Please re-login to edit. Your data is safe." banner after reload.
- * NEVER stores passwords or auth tokens.
+ * Persists ONLY non-secret profile display metadata so the app can hydrate cleanly
+ * after reload without ever storing passwords or auth tokens.
  */
 export function saveLastProfileMeta(user: AuthUser, lastRoute: string): void {
   const safeUser: AuthUser = {
@@ -120,8 +166,8 @@ export function loadLastProfileMeta(): LastProfileMeta | null {
 }
 
 /**
- * Removes only the last-known profile pointer (used when user explicitly clicks "Switch Account"
- * or explicitly signs out — NEVER deletes the underlying IndexedDB records!).
+ * Removes ONLY the active profile pointer (used on explicit Sign Out / Switch Account).
+ * NEVER deletes the underlying IndexedDB records!
  */
 export function clearLastProfileMetaOnly(): void {
   try {
@@ -133,9 +179,253 @@ export function clearLastProfileMetaOnly(): void {
   }
 }
 
+// ============================================================
+// Multi-Tab Broadcast Notification (non-destructive sync)
+// ============================================================
+let vaultChannel: BroadcastChannel | null = null;
+
+function getVaultChannel(): BroadcastChannel | null {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return null;
+  if (!vaultChannel) {
+    try {
+      vaultChannel = new BroadcastChannel('impactmis_persistent_vault_v1');
+    } catch {
+      return null;
+    }
+  }
+  return vaultChannel;
+}
+
+export function notifyVaultUpdated(ownerId: string, key: string): void {
+  try {
+    getVaultChannel()?.postMessage({ type: 'VAULT_UPDATED', ownerId, key, at: Date.now() });
+  } catch {
+    // ignore broadcast failures
+  }
+}
+
+export function subscribeVaultUpdates(
+  ownerId: string,
+  key: string,
+  onUpdate: () => void
+): () => void {
+  const ch = getVaultChannel();
+  if (!ch) return () => {};
+  const handler = (event: MessageEvent) => {
+    const msg = event.data as { type?: string; ownerId?: string; key?: string } | null;
+    if (msg?.type === 'VAULT_UPDATED' && msg.ownerId === ownerId && msg.key === key) {
+      onUpdate();
+    }
+  };
+  ch.addEventListener('message', handler);
+  return () => ch.removeEventListener('message', handler);
+}
+
+// ============================================================
+// Pure Payload Inspection & Timestamp-Based Merge Engine
+// ============================================================
+
+function extractTimestampMs(item: unknown): number {
+  if (!item || typeof item !== 'object') return 0;
+  const rec = item as Record<string, unknown>;
+  const candidates = [
+    rec.updatedAt,
+    rec.updated_at,
+    rec.modifiedAt,
+    rec.modified_at,
+    rec.reviewedAt,
+    rec.reviewed_at,
+    rec.createdAt,
+    rec.created_at,
+    rec.submittedAt,
+    rec.submitted_at,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (typeof val === 'string' && val.trim()) {
+      const parsed = Date.parse(val);
+      if (!Number.isNaN(parsed)) return parsed;
+    }
+  }
+  return 0;
+}
+
+function extractRecordId(item: unknown): string | null {
+  if (!item || typeof item !== 'object') return null;
+  const rec = item as Record<string, unknown>;
+  const id = rec.id ?? rec.client_submission_id ?? rec.client_entry_id ?? rec.code;
+  if (typeof id === 'string' && id.trim()) return id.trim();
+  if (typeof id === 'number' && Number.isFinite(id)) return String(id);
+  return null;
+}
+
 /**
- * Creates a pure in-memory driver (used in unit tests or non-browser environments).
+ * Counts user-visible records inside an API response payload (either top-level array
+ * or known collection properties such as `projects`, `activities`, `villages`, `grants`, etc.).
  */
+export function countPayloadRecords(payload: unknown): number {
+  if (Array.isArray(payload)) return payload.length;
+  if (!payload || typeof payload !== 'object') return 0;
+  let total = 0;
+  for (const [k, v] of Object.entries(payload as Record<string, unknown>)) {
+    if (Array.isArray(v) && (KNOWN_COLLECTION_KEYS.has(k) || v.length > 0)) {
+      total += v.length;
+    }
+  }
+  return total;
+}
+
+/**
+ * Computes operational (non-org/non-user) record count in an OrganizationBackupBundle.
+ */
+export function countOperationalSnapshotRows(tableCounts: Record<string, number> | undefined): number {
+  if (!tableCounts || typeof tableCounts !== 'object') return 0;
+  let total = 0;
+  for (const [table, count] of Object.entries(tableCounts)) {
+    if (!NON_OPERATIONAL_TABLES.has(table)) {
+      total += Number(count || 0);
+    }
+  }
+  return total;
+}
+
+/**
+ * Merges local and server arrays by record `id` + `updatedAt` timestamp (latest wins).
+ * - Preserves local records missing on server unless explicitly deleted by the user.
+ * - Never wipes local records when server returns an empty array `[]`.
+ */
+export function mergeRecordsByIdAndTimestamp<T>(
+  localItems: T[],
+  serverItems: T[],
+  explicitlyDeletedIds: ReadonlySet<string> = new Set()
+): { merged: T[]; localOnlyCount: number } {
+  const byId = new Map<string, { item: T; ts: number; source: 'local' | 'server' }>();
+  const unkeyed: T[] = [];
+  let localOnlyCount = 0;
+
+  for (const item of serverItems) {
+    const id = extractRecordId(item);
+    if (!id) {
+      unkeyed.push(item);
+      continue;
+    }
+    if (explicitlyDeletedIds.has(id)) continue;
+    byId.set(id, { item, ts: extractTimestampMs(item), source: 'server' });
+  }
+
+  for (const item of localItems) {
+    const id = extractRecordId(item);
+    if (!id) {
+      if (serverItems.length === 0) unkeyed.push(item);
+      continue;
+    }
+    if (explicitlyDeletedIds.has(id)) continue;
+
+    const existing = byId.get(id);
+    if (!existing) {
+      byId.set(id, { item, ts: extractTimestampMs(item), source: 'local' });
+      localOnlyCount++;
+    } else {
+      const localTs = extractTimestampMs(item);
+      // Latest timestamp wins; ties keep server version
+      if (localTs > existing.ts) {
+        byId.set(id, { item, ts: localTs, source: 'local' });
+      }
+    }
+  }
+
+  const merged = [...Array.from(byId.values()).map((entry) => entry.item), ...unkeyed];
+  return { merged, localOnlyCount };
+}
+
+export interface ApiPayloadMergeResult<T> {
+  merged: T;
+  preservedLocalData: boolean;
+  needsServerSync: boolean;
+}
+
+/**
+ * Safely reconciles a cached local API payload with a fresh server API response:
+ * - If server returns empty (`[]` or all collections empty) while local has non-empty records,
+ *   keeps the local records and flags `needsServerSync = true` so the app can push them back.
+ * - If both have records, merges collection arrays by `id` + `updatedAt` (latest wins).
+ */
+export function mergeApiPayloads<T>(
+  localPayload: T | null | undefined,
+  serverPayload: T,
+  explicitlyDeletedIds: ReadonlySet<string> = new Set()
+): ApiPayloadMergeResult<T> {
+  if (localPayload === null || localPayload === undefined) {
+    return { merged: serverPayload, preservedLocalData: false, needsServerSync: false };
+  }
+
+  // Case 1: Top-level array response
+  if (Array.isArray(localPayload) && Array.isArray(serverPayload)) {
+    const { merged, localOnlyCount } = mergeRecordsByIdAndTimestamp(
+      localPayload,
+      serverPayload,
+      explicitlyDeletedIds
+    );
+    const serverEmpty = serverPayload.length === 0 && merged.length > 0;
+    return {
+      merged: merged as unknown as T,
+      preservedLocalData: serverEmpty || localOnlyCount > 0,
+      needsServerSync: serverEmpty || localOnlyCount > 0,
+    };
+  }
+
+  // Case 2: Structured object response (e.g. { projects: [...], unrestricted: true })
+  if (
+    typeof localPayload === 'object' &&
+    typeof serverPayload === 'object' &&
+    !Array.isArray(localPayload) &&
+    !Array.isArray(serverPayload)
+  ) {
+    const localObj = localPayload as Record<string, unknown>;
+    const serverObj = serverPayload as Record<string, unknown>;
+    const localCount = countPayloadRecords(localObj);
+    const serverCount = countPayloadRecords(serverObj);
+
+    // If neither payload holds known collections, prefer the fresh server object
+    if (localCount === 0 && serverCount === 0) {
+      return { merged: serverPayload, preservedLocalData: false, needsServerSync: false };
+    }
+
+    const out: Record<string, unknown> = { ...serverObj };
+    let totalLocalOnly = 0;
+
+    for (const key of Object.keys(localObj)) {
+      const localVal = localObj[key];
+      const serverVal = serverObj[key];
+      if (Array.isArray(localVal) && Array.isArray(serverVal)) {
+        const { merged, localOnlyCount } = mergeRecordsByIdAndTimestamp(
+          localVal,
+          serverVal,
+          explicitlyDeletedIds
+        );
+        out[key] = merged;
+        totalLocalOnly += localOnlyCount;
+      } else if (Array.isArray(localVal) && localVal.length > 0 && serverVal === undefined) {
+        out[key] = localVal;
+        totalLocalOnly += localVal.length;
+      }
+    }
+
+    const preserved = totalLocalOnly > 0 || (serverCount === 0 && localCount > 0);
+    return {
+      merged: out as T,
+      preservedLocalData: preserved,
+      needsServerSync: preserved,
+    };
+  }
+
+  return { merged: serverPayload, preservedLocalData: false, needsServerSync: false };
+}
+
+// ============================================================
+// Storage Drivers (Memory for tests + IndexedDB for browser)
+// ============================================================
+
 export function createMemoryStorageDriver(): PersistentStorageDriver {
   const map = new Map<string, PersistentEnvelope<unknown>>();
   return {
@@ -273,6 +563,7 @@ export async function savePersistentRecord<T>(
     updatedAt: new Date().toISOString(),
   };
   await activeDriver.put(envelope);
+  notifyVaultUpdated(ownerId, key);
   return envelope;
 }
 
@@ -298,21 +589,87 @@ export async function listPersistentRecordsForOwner(
 }
 
 /**
+ * Records a user-initiated single-record deletion so merge reconciliation knows
+ * the user intentionally deleted this record (never called on logout/login).
+ */
+export async function recordExplicitDeletion(ownerId: string, recordId: string): Promise<void> {
+  const cleanId = String(recordId || '').trim();
+  if (!cleanId) return;
+  const existing = await loadPersistentRecord<string[]>(ownerId, EXPLICIT_DELETIONS_KEY);
+  const next = new Set(existing?.value ?? []);
+  next.add(cleanId);
+  // Keep latest 500 explicit deletion tombstones
+  const list = Array.from(next).slice(-500);
+  await savePersistentRecord(ownerId, EXPLICIT_DELETIONS_KEY, list);
+}
+
+export async function getExplicitDeletions(ownerId: string): Promise<Set<string>> {
+  const existing = await loadPersistentRecord<string[]>(ownerId, EXPLICIT_DELETIONS_KEY);
+  return new Set(existing?.value ?? []);
+}
+
+/**
+ * Saves a full restorable organization snapshot into IndexedDB.
+ * SAFETY GUARD: Refuses to overwrite a richer local snapshot with an empty server snapshot
+ * unless `allowShrink: true` (explicit user delete).
+ */
+export async function saveFullWorkspaceSnapshot(
+  ownerId: string,
+  bundle: Omit<StoredWorkspaceSnapshot, 'operationalRows'>,
+  options: { allowShrink?: boolean } = {}
+): Promise<{ saved: boolean; snapshot: StoredWorkspaceSnapshot }> {
+  const operationalRows = countOperationalSnapshotRows(bundle.tableCounts);
+  const incoming: StoredWorkspaceSnapshot = {
+    ...bundle,
+    operationalRows,
+  };
+
+  const existingEnv = await loadPersistentRecord<StoredWorkspaceSnapshot>(
+    ownerId,
+    FULL_SNAPSHOT_KEY
+  );
+  const existing = existingEnv?.value;
+
+  if (
+    existing &&
+    !options.allowShrink &&
+    existing.operationalRows > 0 &&
+    incoming.operationalRows === 0
+  ) {
+    // NEVER overwrite real local data with an empty server snapshot!
+    return { saved: false, snapshot: existing };
+  }
+
+  await savePersistentRecord(ownerId, FULL_SNAPSHOT_KEY, incoming);
+  return { saved: true, snapshot: incoming };
+}
+
+export async function loadFullWorkspaceSnapshot(
+  ownerId: string
+): Promise<StoredWorkspaceSnapshot | null> {
+  const env = await loadPersistentRecord<StoredWorkspaceSnapshot>(ownerId, FULL_SNAPSHOT_KEY);
+  return env?.value ?? null;
+}
+
+/**
  * EXPLICIT USER DELETE ONLY:
- * Deletes a single persisted record. Must NEVER be invoked by logout or session-expired handlers.
+ * Deletes a single persisted record. Must NEVER be invoked by logout, login, or session-expired handlers.
  */
 export async function deletePersistentRecordExplicitly(
   ownerId: string,
   key: string
 ): Promise<void> {
   await activeDriver.delete(buildScopedStorageKey(ownerId, key));
+  notifyVaultUpdated(ownerId, key);
 }
 
 /**
  * EXPLICIT USER DELETE ONLY:
- * Deletes all locally cached records for a specific ownerId ONLY after explicit user confirmation.
- * Must NEVER be invoked by logout or session-expired handlers.
+ * Deletes all locally cached records for a specific ownerId ONLY after explicit user confirmation
+ * ("Delete My Data"). Must NEVER be invoked by logout, login, or session-expired handlers.
  */
 export async function clearAllUserDataExplicitly(ownerId: string): Promise<number> {
-  return activeDriver.deleteAllByOwner(ownerId);
+  const count = await activeDriver.deleteAllByOwner(ownerId);
+  notifyVaultUpdated(ownerId, '*');
+  return count;
 }

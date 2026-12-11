@@ -858,7 +858,7 @@ export const GoogleDriveBackupPanel: React.FC = () => {
           className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-40 cursor-pointer"
         >
           <Trash2 className="h-3.5 w-3.5" />
-          Clear Local Browser Cache
+          Delete My Data (Clear Local Cache)
         </button>
       </div>
 

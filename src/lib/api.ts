@@ -1,6 +1,9 @@
 import {
   getActiveDataOwnerId,
+  getExplicitDeletions,
   loadPersistentRecord,
+  mergeApiPayloads,
+  recordExplicitDeletion,
   savePersistentRecord,
 } from './persistentDataStore';
 
@@ -41,8 +44,17 @@ function isCacheableGetUrl(url: string): boolean {
   return (
     url.startsWith('/api/') &&
     !url.startsWith('/api/auth/') &&
-    !url.startsWith('/api/cloud-backup/')
+    !url.startsWith('/api/cloud-backup/') &&
+    !url.startsWith('/api/org-backup/export')
   );
+}
+
+function extractDeletedRecordIdFromUrl(url: string): string | null {
+  const clean = url.split('?')[0].replace(/\/+$/, '');
+  const parts = clean.split('/');
+  const last = parts[parts.length - 1] ?? '';
+  if (!last || last === 'api' || last.length < 2) return null;
+  return decodeURIComponent(last);
 }
 
 async function attemptSessionRecovery(): Promise<string | null> {
@@ -157,17 +169,46 @@ export async function apiFetch<T = unknown>(
     typeof window !== 'undefined' &&
     (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') &&
     !url.startsWith('/api/auth/') &&
-    !url.startsWith('/api/cloud-backup/')
+    !url.startsWith('/api/cloud-backup/') &&
+    !url.startsWith('/api/org-backup/')
   ) {
+    if (method === 'DELETE') {
+      const deletedId = extractDeletedRecordIdFromUrl(url);
+      if (deletedId) {
+        await recordExplicitDeletion(getActiveDataOwnerId(), deletedId).catch(() => {});
+      }
+      window.dispatchEvent(new Event('impactmis:explicit-delete'));
+    }
     window.dispatchEvent(new Event('impactmis:data-mutated'));
   }
 
   if (contentType.includes('application/json')) {
     const json = (await res.json()) as T;
     if (canCacheGet && typeof window !== 'undefined') {
-      void savePersistentRecord(getActiveDataOwnerId(), cacheKey, json).catch(() => {
-        // Non-blocking IndexedDB write
-      });
+      const ownerId = getActiveDataOwnerId();
+      try {
+        const [cached, deletedIds] = await Promise.all([
+          loadPersistentRecord<T>(ownerId, cacheKey),
+          getExplicitDeletions(ownerId),
+        ]);
+        const { merged, needsServerSync } = mergeApiPayloads<T>(
+          cached?.value,
+          json,
+          deletedIds
+        );
+
+        // Save merged payload (NEVER overwriting non-empty local data with an empty server response)
+        void savePersistentRecord(ownerId, cacheKey, merged).catch(() => {});
+
+        if (needsServerSync) {
+          window.dispatchEvent(
+            new CustomEvent('impactmis:local-data-sync-needed', { detail: { url } })
+          );
+        }
+        return merged;
+      } catch {
+        void savePersistentRecord(ownerId, cacheKey, json).catch(() => {});
+      }
     }
     return json;
   }

@@ -3,6 +3,7 @@ import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   AlertTriangle,
   ArrowLeftCircle,
+  CheckCircle2,
   CheckSquare,
   Eye,
   FolderKanban,
@@ -10,8 +11,10 @@ import {
   Loader2,
   LogIn,
   Menu,
+  RefreshCw,
   Smartphone,
   Sparkles,
+  X,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -24,9 +27,15 @@ import { signOutGoogle } from './lib/googleAuth';
 import { clearDriveTokenCache } from './lib/googleDriveBackup';
 import {
   clearLastProfileMetaOnly,
+  countOperationalSnapshotRows,
+  getActiveDataOwnerId,
+  listPersistentRecordsForOwner,
+  loadFullWorkspaceSnapshot,
   loadLastProfileMeta,
+  saveFullWorkspaceSnapshot,
   saveLastProfileMeta,
   setActiveDataOwnerId,
+  type StoredWorkspaceSnapshot,
 } from './lib/persistentDataStore';
 import { auth, authFetch, testConnection } from './lib/firebase';
 import {
@@ -81,6 +90,10 @@ export default function App() {
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState<boolean>(false);
   const [reLoginModalOpen, setReLoginModalOpen] = useState<boolean>(false);
+  const [dataSyncBanner, setDataSyncBanner] = useState<{
+    kind: 'loading' | 'syncing' | 'restored';
+    message: string;
+  } | null>(null);
   const [adminBackup, setAdminBackup] = useState<{
     user: AuthUser;
     token: string | null;
@@ -102,8 +115,135 @@ export default function App() {
   const cloudRestoreInProgressRef = useRef<boolean>(false);
   const cloudBackupInFlightRef = useRef<Promise<void> | null>(null);
   const cloudBackupTimerRef = useRef<number | null>(null);
+  const localSnapTimerRef = useRef<number | null>(null);
+  const localSyncInFlightRef = useRef<boolean>(false);
+  const bannerTimerRef = useRef<number | null>(null);
   userRef.current = user;
   adminBackupRef.current = adminBackup;
+
+  function showTransientDataBanner(
+    kind: 'loading' | 'syncing' | 'restored',
+    message: string,
+    autoClearMs?: number
+  ) {
+    if (bannerTimerRef.current !== null) {
+      window.clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = null;
+    }
+    setDataSyncBanner({ kind, message });
+    if (autoClearMs) {
+      bannerTimerRef.current = window.setTimeout(() => {
+        bannerTimerRef.current = null;
+        setDataSyncBanner(null);
+      }, autoClearMs);
+    }
+  }
+
+  function canSyncOrgSnapshot(targetUser: AuthUser | null): boolean {
+    if (!targetUser || !targetUser.organizationId) return false;
+    return (
+      targetUser.role === 'NGO_ADMIN' ||
+      targetUser.role === 'DIRECTOR' ||
+      targetUser.role === 'PROGRAM_MANAGER'
+    );
+  }
+
+  async function captureOrgSnapshotToIndexedDb(
+    targetUser: AuthUser,
+    allowShrink = false
+  ): Promise<StoredWorkspaceSnapshot | null> {
+    if (!canSyncOrgSnapshot(targetUser)) return null;
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        backup?: Omit<StoredWorkspaceSnapshot, 'operationalRows'>;
+      }>('/api/org-backup/export');
+      if (!res?.ok || !res.backup) return null;
+      const ownerId = getActiveDataOwnerId(targetUser);
+      const saved = await saveFullWorkspaceSnapshot(ownerId, res.backup, { allowShrink });
+      return saved.snapshot;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Reconciles local IndexedDB data with the server on login/re-login or empty-server detection.
+   * - If server returned empty after restart while IndexedDB has saved data:
+   *   preserves local data, shows "Local data found, syncing...", pushes local snapshot to server,
+   *   and restores live views without EVER wiping user data!
+   */
+  async function reconcileWorkspaceOnLogin(
+    targetUser: AuthUser,
+    options: { showWelcomeBack?: boolean } = {}
+  ): Promise<void> {
+    if (localSyncInFlightRef.current) return;
+    const ownerId = getActiveDataOwnerId(targetUser);
+    localSyncInFlightRef.current = true;
+    try {
+      const [localSnap, localRecords] = await Promise.all([
+        loadFullWorkspaceSnapshot(ownerId),
+        listPersistentRecordsForOwner(ownerId),
+      ]);
+      const hasLocalRecords = localRecords.length > 0 || (localSnap?.operationalRows ?? 0) > 0;
+
+      if (hasLocalRecords && options.showWelcomeBack) {
+        showTransientDataBanner('loading', 'Loading your saved data...');
+      }
+
+      if (canSyncOrgSnapshot(targetUser)) {
+        const serverRes = await apiFetch<{
+          ok: boolean;
+          backup?: Omit<StoredWorkspaceSnapshot, 'operationalRows'>;
+        }>('/api/org-backup/export').catch(() => null);
+
+        if (serverRes?.ok && serverRes.backup) {
+          const serverOpRows = countOperationalSnapshotRows(serverRes.backup.tableCounts);
+
+          if (localSnap && localSnap.operationalRows > 0 && serverOpRows === 0) {
+            // Server came back empty while browser IndexedDB has real saved data — push back!
+            showTransientDataBanner(
+              'syncing',
+              'Local data found, syncing your saved records back to the workspace...'
+            );
+            const restoreRes = await apiFetch<{ ok: boolean; restoredRows?: number }>(
+              '/api/org-backup/restore',
+              {
+                method: 'POST',
+                body: JSON.stringify({ backup: localSnap }),
+              }
+            ).catch(() => null);
+
+            if (restoreRes?.ok) {
+              setCloudSyncRevision((prev) => prev + 1);
+              window.dispatchEvent(new Event('impactmis:submissions-updated'));
+              showTransientDataBanner(
+                'restored',
+                'Welcome back! Your data has been restored.',
+                6000
+              );
+              return;
+            }
+          } else {
+            // Server has live data — save/refresh protected IndexedDB snapshot
+            await saveFullWorkspaceSnapshot(ownerId, serverRes.backup, { allowShrink: false });
+          }
+        }
+      }
+
+      if (options.showWelcomeBack) {
+        showTransientDataBanner(
+          'restored',
+          'Welcome back! Your data has been restored.',
+          5000
+        );
+      } else {
+        setDataSyncBanner(null);
+      }
+    } finally {
+      localSyncInFlightRef.current = false;
+    }
+  }
 
   function getActiveSuperAdminToken(): string | null {
     if (userRef.current?.role === 'SUPER_ADMIN') {
@@ -419,11 +559,24 @@ export default function App() {
     saveLastProfileMeta(user, safeRoute);
   }, [user, activeRoute, sessionExpired]);
 
-  // Automatically back up full workspace to Firebase Firestore 2 seconds after any create/update/delete,
-  // and immediately when impactmis:flush-cloud-backup is dispatched (e.g., after NGO creation or password reset).
+  // Automatically back up workspace to Firebase Firestore (Super Admin) AND local IndexedDB snapshot (NGO leaders)
+  // after any create/update/import, and push local IndexedDB back to server if an empty server response is detected.
   useEffect(() => {
-    if (!user) return;
+    if (!user || sessionExpired) return;
+
+    const scheduleLocalSnapshot = (allowShrink = false) => {
+      if (!canSyncOrgSnapshot(user)) return;
+      if (localSnapTimerRef.current !== null) {
+        window.clearTimeout(localSnapTimerRef.current);
+      }
+      localSnapTimerRef.current = window.setTimeout(() => {
+        localSnapTimerRef.current = null;
+        void captureOrgSnapshotToIndexedDb(user, allowShrink);
+      }, 1500);
+    };
+
     const handleMutation = () => {
+      scheduleLocalSnapshot(false);
       if (cloudRestoreInProgressRef.current) return;
       if (!getActiveSuperAdminToken() || !isFirebaseReadyAndSignedIn()) return;
       if (cloudBackupTimerRef.current !== null) {
@@ -435,7 +588,16 @@ export default function App() {
       }, 2000);
     };
 
+    const handleExplicitDelete = () => {
+      scheduleLocalSnapshot(true);
+    };
+
+    const handleLocalSyncNeeded = () => {
+      void reconcileWorkspaceOnLogin(user, { showWelcomeBack: false });
+    };
+
     const handleImmediateFlush = () => {
+      scheduleLocalSnapshot(false);
       if (cloudRestoreInProgressRef.current) return;
       if (!getActiveSuperAdminToken() || !isFirebaseReadyAndSignedIn()) return;
       if (cloudBackupTimerRef.current !== null) {
@@ -445,17 +607,28 @@ export default function App() {
       void backupWorkspacesToCloud();
     };
 
+    // Initial silent reconciliation & local snapshot refresh on workspace mount
+    void reconcileWorkspaceOnLogin(user, { showWelcomeBack: false });
+
     window.addEventListener('impactmis:data-mutated', handleMutation);
+    window.addEventListener('impactmis:explicit-delete', handleExplicitDelete);
+    window.addEventListener('impactmis:local-data-sync-needed', handleLocalSyncNeeded);
     window.addEventListener('impactmis:flush-cloud-backup', handleImmediateFlush);
     return () => {
       window.removeEventListener('impactmis:data-mutated', handleMutation);
+      window.removeEventListener('impactmis:explicit-delete', handleExplicitDelete);
+      window.removeEventListener('impactmis:local-data-sync-needed', handleLocalSyncNeeded);
       window.removeEventListener('impactmis:flush-cloud-backup', handleImmediateFlush);
       if (cloudBackupTimerRef.current !== null) {
         window.clearTimeout(cloudBackupTimerRef.current);
         cloudBackupTimerRef.current = null;
       }
+      if (localSnapTimerRef.current !== null) {
+        window.clearTimeout(localSnapTimerRef.current);
+        localSnapTimerRef.current = null;
+      }
     };
-  }, [user, adminBackup]);
+  }, [user, adminBackup, sessionExpired]);
 
   useEffect(() => {
     registerSessionRecoveryHandler(async () => {
@@ -631,6 +804,7 @@ export default function App() {
     const nextRoute = defaultRouteFor(nextUser);
     setActiveRoute(nextRoute);
     saveLastProfileMeta(nextUser, nextRoute);
+    void reconcileWorkspaceOnLogin(nextUser, { showWelcomeBack: true });
   }
 
   function handleReAuthenticated(reAuthUser: AuthUser) {
@@ -648,6 +822,7 @@ export default function App() {
     saveLastProfileMeta(reAuthUser, nextRoute);
     setCloudSyncRevision((prev) => prev + 1);
     window.dispatchEvent(new Event('impactmis:submissions-updated'));
+    void reconcileWorkspaceOnLogin(reAuthUser, { showWelcomeBack: true });
   }
 
   function handleStartImpersonation(targetUser: AuthUser, targetToken: string) {
@@ -690,6 +865,13 @@ export default function App() {
         new Promise<void>((resolve) => window.setTimeout(resolve, 4000)),
       ]);
     }
+    // Flush latest NGO workspace snapshot to local IndexedDB BEFORE signing out
+    if (userRef.current && canSyncOrgSnapshot(userRef.current)) {
+      await Promise.race([
+        captureOrgSnapshotToIndexedDb(userRef.current, false),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
+      ]);
+    }
     cloudRestoredRef.current = false;
     void apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     // CRITICAL: Clear ONLY authentication tokens & session pointers.
@@ -701,6 +883,7 @@ export default function App() {
     setUser(null);
     setSessionExpired(false);
     setReLoginModalOpen(false);
+    setDataSyncBanner(null);
     setSessionNotice(null);
     setMobileMenuOpen(false);
     void signOutGoogle();
@@ -813,6 +996,37 @@ export default function App() {
           </div>
         )}
 
+        {/* Data Restoration & Sync Feedback Banner (reassures user on re-login) */}
+        {dataSyncBanner && !sessionExpired && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="data-sync-banner"
+            className={`flex items-center justify-between gap-3 border-b px-4 py-2 text-xs sm:text-sm font-semibold ${
+              dataSyncBanner.kind === 'restored'
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                : 'border-amber-200 bg-amber-50 text-amber-900'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {dataSyncBanner.kind === 'restored' ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-amber-700" aria-hidden="true" />
+              )}
+              <span>{dataSyncBanner.message}</span>
+            </div>
+            <button
+              type="button"
+              aria-label="Dismiss data status message"
+              onClick={() => setDataSyncBanner(null)}
+              className="rounded-lg p-1 hover:bg-black/5 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
         {/* Mobile Top Bar (Dark Green) */}
         <header className="flex items-center justify-between border-b border-emerald-900 bg-emerald-950 px-4 py-3 text-white md:hidden">
           <button
@@ -851,6 +1065,7 @@ export default function App() {
           )}
           {effectiveRoute === 'ngo-profile' && (
             <NgoProfileView
+              key={cloudSyncRevision}
               onProfileUpdated={(patch) =>
                 setUser((prev) => (prev ? { ...prev, ...patch } : prev))
               }
@@ -858,13 +1073,17 @@ export default function App() {
           )}
           {effectiveRoute === 'staff' && (
             <StaffView
+              key={cloudSyncRevision}
               currentUserId={user.id}
               onImpersonateStaff={handleStartImpersonation}
             />
           )}
-          {effectiveRoute === 'projects' && <ProjectsView user={user} />}
+          {effectiveRoute === 'projects' && (
+            <ProjectsView key={cloudSyncRevision} user={user} />
+          )}
           {effectiveRoute === 'forms' && (
             <FormsView
+              key={cloudSyncRevision}
               user={user}
               onOpenAutoReport={handleOpenAutoReport}
               onNavigateToDashboard={() => navigateTo('dashboard')}
@@ -878,16 +1097,20 @@ export default function App() {
               onToggleSimulatedOffline={() => setSimulatedOffline((prev) => !prev)}
             />
           )}
-          {effectiveRoute === 'approvals' && <ApprovalsView />}
+          {effectiveRoute === 'approvals' && <ApprovalsView key={cloudSyncRevision} />}
           {effectiveRoute === 'dashboard' && (
             <DashboardView
+              key={cloudSyncRevision}
               user={user}
               onOpenBranding={() => navigateTo('ngo-profile')}
             />
           )}
-          {effectiveRoute === 'finance' && <FinanceView user={user} />}
+          {effectiveRoute === 'finance' && (
+            <FinanceView key={cloudSyncRevision} user={user} />
+          )}
           {effectiveRoute === 'reports' && (
             <ReportsView
+              key={cloudSyncRevision}
               user={user}
               initialReportKey={selectedReportKey}
               onNavigate={navigateTo}

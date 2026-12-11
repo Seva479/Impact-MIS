@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildScopedStorageKey,
   clearAllUserDataExplicitly,
   createMemoryStorageDriver,
   deletePersistentRecordExplicitly,
+  getExplicitDeletions,
   listPersistentRecordsForOwner,
+  loadFullWorkspaceSnapshot,
   loadPersistentRecord,
+  mergeApiPayloads,
+  mergeRecordsByIdAndTimestamp,
+  recordExplicitDeletion,
+  saveFullWorkspaceSnapshot,
   savePersistentRecord,
   setPersistentStorageDriverForTests,
 } from './persistentDataStore';
@@ -15,72 +20,139 @@ test('persistentDataStore stores user entries/grants keyed by ownerId and surviv
   const driver = createMemoryStorageDriver();
   setPersistentStorageDriverForTests(driver);
 
-  const ownerA = 'org:ngo_sarathi';
-  const ownerB = 'org:ngo_other';
+  const ownerA = 'org:org_sarathi';
+  const grants = [{ id: 'g1', name: 'WASH Grant 2026', sanctionedAmount: 500000 }];
+  const entries = [{ id: 'e1', voucherNumber: 'VCH-001', amount: 25000 }];
 
-  await savePersistentRecord(ownerA, 'api:/api/finance', {
-    transactions: [{ id: 'fin_1', amount: 15000, budgetHead: 'Program Operations' }],
-  });
-  await savePersistentRecord(ownerA, 'api:/api/projects', {
-    projects: [{ id: 'prj_1', code: 'WAT-01', name: 'Clean Water' }],
-  });
-  await savePersistentRecord(ownerB, 'api:/api/finance', {
-    transactions: [{ id: 'fin_other', amount: 99000 }],
-  });
+  await savePersistentRecord(ownerA, 'api:/api/finance', { grants, entries });
+  await savePersistentRecord(ownerA, 'draft:expenditure', { remarks: 'Unsaved voucher draft' });
 
-  // Simulate session expiration / logout: ONLY clears auth token, NEVER wipes persistent vault
-  let authToken: string | null = 'active-jwt-token';
-  const logoutAuthOnly = () => {
-    authToken = null;
+  // Simulate session expiry & explicit logout (ONLY auth token cleared — persistent store untouched)
+  const simulatedLogout = () => {
+    const authToken: string | null = null;
+    return authToken;
   };
-  logoutAuthOnly();
-  assert.equal(authToken, null);
+  assert.equal(simulatedLogout(), null);
 
-  // Hydrate after logout/session expiry: ALL user data MUST still exist intact!
-  const hydratedFinance = await loadPersistentRecord<{ transactions: { id: string; amount: number }[] }>(
+  // Hydrate back on reload/re-login: all records MUST remain intact
+  const restoredFinance = await loadPersistentRecord<{ grants: typeof grants; entries: typeof entries }>(
     ownerA,
     'api:/api/finance'
   );
-  const hydratedProjects = await loadPersistentRecord<{ projects: { code: string }[] }>(
-    ownerA,
-    'api:/api/projects'
-  );
+  const restoredDraft = await loadPersistentRecord<{ remarks: string }>(ownerA, 'draft:expenditure');
 
-  assert.ok(hydratedFinance);
-  assert.equal(hydratedFinance.value.transactions.length, 1);
-  assert.equal(hydratedFinance.value.transactions[0].amount, 15000);
-  assert.ok(hydratedProjects);
-  assert.equal(hydratedProjects.value.projects[0].code, 'WAT-01');
+  assert.ok(restoredFinance);
+  assert.equal(restoredFinance.value.grants.length, 1);
+  assert.equal(restoredFinance.value.grants[0].name, 'WASH Grant 2026');
+  assert.equal(restoredFinance.value.entries[0].amount, 25000);
+  assert.equal(restoredDraft?.value.remarks, 'Unsaved voucher draft');
+});
 
-  // Verify tenant/user scoping isolates ownerA from ownerB
-  assert.notEqual(
-    buildScopedStorageKey(ownerA, 'api:/api/finance'),
-    buildScopedStorageKey(ownerB, 'api:/api/finance')
-  );
-  const ownerARecords = await listPersistentRecordsForOwner(ownerA);
-  assert.equal(ownerARecords.length, 2);
+test('mergeApiPayloads NEVER overwrites non-empty local data with an empty server response on re-login', () => {
+  const localProjects = {
+    projects: [
+      { id: 'p1', name: 'Jal Jeevan WASH', updatedAt: '2026-12-10T10:00:00.000Z' },
+      { id: 'p2', name: 'Rural Education', updatedAt: '2026-12-10T11:00:00.000Z' },
+    ],
+    unrestricted: true,
+  };
+  const emptyServerResponse = {
+    projects: [],
+    unrestricted: true,
+  };
+
+  const result = mergeApiPayloads(localProjects, emptyServerResponse);
+  assert.equal(result.preservedLocalData, true);
+  assert.equal(result.needsServerSync, true);
+  assert.equal(result.merged.projects.length, 2);
+  assert.equal(result.merged.projects[0].name, 'Jal Jeevan WASH');
+});
+
+test('mergeRecordsByIdAndTimestamp merges local + server by id and latest updatedAt while honoring explicit deletes', async () => {
+  const driver = createMemoryStorageDriver();
+  setPersistentStorageDriverForTests(driver);
+
+  const owner = 'org:org_merge_test';
+  await recordExplicitDeletion(owner, 'p_deleted');
+  const deletedIds = await getExplicitDeletions(owner);
+
+  const localItems = [
+    { id: 'p1', name: 'Updated Locally', updatedAt: '2026-12-11T12:00:00.000Z' },
+    { id: 'p2', name: 'Old Local Copy', updatedAt: '2026-12-09T08:00:00.000Z' },
+    { id: 'p3', name: 'Offline Created Project', updatedAt: '2026-12-11T13:00:00.000Z' },
+    { id: 'p_deleted', name: 'User Deleted Project', updatedAt: '2026-12-11T09:00:00.000Z' },
+  ];
+  const serverItems = [
+    { id: 'p1', name: 'Stale Server Copy', updatedAt: '2026-12-10T12:00:00.000Z' },
+    { id: 'p2', name: 'Newer Server Copy', updatedAt: '2026-12-11T14:00:00.000Z' },
+    { id: 'p4', name: 'Server Only Project', updatedAt: '2026-12-11T15:00:00.000Z' },
+  ];
+
+  const { merged, localOnlyCount } = mergeRecordsByIdAndTimestamp(localItems, serverItems, deletedIds);
+  const byId = new Map(merged.map((m) => [m.id, m.name]));
+
+  assert.equal(localOnlyCount, 1); // p3
+  assert.equal(byId.get('p1'), 'Updated Locally'); // local newer timestamp wins
+  assert.equal(byId.get('p2'), 'Newer Server Copy'); // server newer timestamp wins
+  assert.equal(byId.get('p3'), 'Offline Created Project'); // local-only preserved
+  assert.equal(byId.get('p4'), 'Server Only Project'); // server-only included
+  assert.equal(byId.has('p_deleted'), false); // explicitly deleted record stays deleted
+});
+
+test('saveFullWorkspaceSnapshot refuses to overwrite a richer local snapshot with an empty server snapshot', async () => {
+  const driver = createMemoryStorageDriver();
+  setPersistentStorageDriverForTests(driver);
+
+  const owner = 'org:org_snap';
+  const richSave = await saveFullWorkspaceSnapshot(owner, {
+    format: 'impactmis-ngo-backup-v1',
+    exportedAt: '2026-12-11T10:00:00.000Z',
+    organizationId: 'org_snap',
+    organizationName: 'Sarathi Sanstha',
+    organizationSlug: 'sarathi',
+    totalRows: 12,
+    tableCounts: { organizations: 1, users: 2, projects: 4, villages: 5 },
+    chunks: [{ tableName: 'projects', rows: [{ id: 'p1' }] }],
+  });
+  assert.equal(richSave.saved, true);
+  assert.equal(richSave.snapshot.operationalRows, 9);
+
+  // Server restarts empty (only org + users, 0 operational rows)
+  const emptyAttempt = await saveFullWorkspaceSnapshot(owner, {
+    format: 'impactmis-ngo-backup-v1',
+    exportedAt: '2026-12-11T11:00:00.000Z',
+    organizationId: 'org_snap',
+    organizationName: 'Sarathi Sanstha',
+    organizationSlug: 'sarathi',
+    totalRows: 3,
+    tableCounts: { organizations: 1, users: 2 },
+    chunks: [],
+  });
+  assert.equal(emptyAttempt.saved, false);
+
+  const loaded = await loadFullWorkspaceSnapshot(owner);
+  assert.equal(loaded?.operationalRows, 9);
+  assert.equal(loaded?.tableCounts.projects, 4);
 });
 
 test('data is ONLY removed when explicit delete functions are called and stays isolated to that owner', async () => {
   const driver = createMemoryStorageDriver();
   setPersistentStorageDriverForTests(driver);
 
-  const ownerA = 'org:ngo_a';
-  const ownerB = 'org:ngo_b';
+  const ownerA = 'org:org_alpha';
+  const ownerB = 'org:org_beta';
 
+  await savePersistentRecord(ownerA, 'projects', [{ id: 'p1' }]);
   await savePersistentRecord(ownerA, 'grants', [{ id: 'g1' }]);
-  await savePersistentRecord(ownerA, 'entries', [{ id: 'e1' }]);
-  await savePersistentRecord(ownerB, 'grants', [{ id: 'g2' }]);
+  await savePersistentRecord(ownerB, 'projects', [{ id: 'p99' }]);
 
-  // Explicit single-record delete removes only the targeted key
-  await deletePersistentRecordExplicitly(ownerA, 'grants');
-  assert.equal(await loadPersistentRecord(ownerA, 'grants'), null);
-  assert.ok(await loadPersistentRecord(ownerA, 'entries'));
-  assert.ok(await loadPersistentRecord(ownerB, 'grants'));
+  await deletePersistentRecordExplicitly(ownerA, 'projects');
+  assert.equal(await loadPersistentRecord(ownerA, 'projects'), null);
+  assert.ok(await loadPersistentRecord(ownerA, 'grants'));
+  assert.ok(await loadPersistentRecord(ownerB, 'projects'));
 
-  // Explicit clearAllUserDataExplicitly removes only ownerA's remaining records
-  const removed = await clearAllUserDataExplicitly(ownerA);
-  assert.equal(removed, 1);
+  const deletedCount = await clearAllUserDataExplicitly(ownerA);
+  assert.equal(deletedCount, 1);
   assert.equal((await listPersistentRecordsForOwner(ownerA)).length, 0);
   assert.equal((await listPersistentRecordsForOwner(ownerB)).length, 1);
 });

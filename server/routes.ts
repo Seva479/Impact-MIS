@@ -1262,7 +1262,7 @@ apiRouter.patch(
 
 apiRouter.get(
   '/org-backup/export',
-  requireRole(['NGO_ADMIN', 'DIRECTOR']),
+  requireRole(['NGO_ADMIN', 'DIRECTOR', 'PROGRAM_MANAGER']),
   (req: AuthedRequest, res) => {
     const orgId = req.authUser!.organizationId;
     if (!orgId) {
@@ -1282,7 +1282,7 @@ apiRouter.get(
 
 apiRouter.post(
   '/org-backup/restore',
-  requireRole(['NGO_ADMIN', 'DIRECTOR']),
+  requireRole(['NGO_ADMIN', 'DIRECTOR', 'PROGRAM_MANAGER']),
   (req: AuthedRequest, res) => {
     const orgId = req.authUser!.organizationId;
     if (!orgId) {
