@@ -699,6 +699,71 @@ export async function purgeCachedFinanceRecords(
           grants: nextGrants,
         });
       }
+    } else if (
+      env.key === FULL_SNAPSHOT_KEY &&
+      env.value &&
+      typeof env.value === 'object' &&
+      Array.isArray((env.value as StoredWorkspaceSnapshot).chunks)
+    ) {
+      const snap = env.value as StoredWorkspaceSnapshot;
+      let changed = false;
+      const nextTableCounts: Record<string, number> = {};
+      const nextChunks: unknown[] = [];
+
+      for (const rawChunk of snap.chunks) {
+        if (!rawChunk || typeof rawChunk !== 'object') {
+          nextChunks.push(rawChunk);
+          continue;
+        }
+        const chunk = rawChunk as {
+          tableName?: string;
+          rowCount?: number;
+          rows?: Record<string, unknown>[];
+        };
+        const tbl = String(chunk.tableName ?? '');
+        const rows = Array.isArray(chunk.rows) ? chunk.rows : [];
+        let filteredRows = rows;
+
+        if (tbl === 'financial_transactions') {
+          if (options.deleteAllTransactions) {
+            filteredRows = [];
+          } else if (txIdSet.size > 0) {
+            filteredRows = rows.filter((r) => {
+              const id = extractRecordId(r);
+              return !id || !txIdSet.has(id);
+            });
+          }
+        } else if (tbl === 'grants') {
+          if (options.deleteAllGrants) {
+            filteredRows = [];
+          } else if (grantIdSet.size > 0) {
+            filteredRows = rows.filter((r) => {
+              const id = extractRecordId(r);
+              return !id || !grantIdSet.has(id);
+            });
+          }
+        }
+
+        if (filteredRows.length !== rows.length) {
+          changed = true;
+        }
+        if (filteredRows.length > 0) {
+          nextChunks.push({ ...chunk, rows: filteredRows, rowCount: filteredRows.length });
+          nextTableCounts[tbl] = (nextTableCounts[tbl] ?? 0) + filteredRows.length;
+        }
+      }
+
+      if (changed) {
+        const totalRows = Object.values(nextTableCounts).reduce((sum, n) => sum + n, 0);
+        const operationalRows = countOperationalSnapshotRows(nextTableCounts);
+        await savePersistentRecord(ownerId, FULL_SNAPSHOT_KEY, {
+          ...snap,
+          chunks: nextChunks,
+          tableCounts: nextTableCounts,
+          totalRows,
+          operationalRows,
+        });
+      }
     }
   }
 }

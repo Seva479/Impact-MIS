@@ -116,6 +116,7 @@ export default function App() {
   const cloudBackupInFlightRef = useRef<Promise<void> | null>(null);
   const cloudBackupTimerRef = useRef<number | null>(null);
   const localSnapTimerRef = useRef<number | null>(null);
+  const localSnapAllowShrinkRef = useRef<boolean>(false);
   const localSyncInFlightRef = useRef<boolean>(false);
   const bannerTimerRef = useRef<number | null>(null);
   userRef.current = user;
@@ -566,13 +567,18 @@ export default function App() {
 
     const scheduleLocalSnapshot = (allowShrink = false) => {
       if (!canSyncOrgSnapshot(user)) return;
+      if (allowShrink) {
+        localSnapAllowShrinkRef.current = true;
+      }
       if (localSnapTimerRef.current !== null) {
         window.clearTimeout(localSnapTimerRef.current);
       }
       localSnapTimerRef.current = window.setTimeout(() => {
         localSnapTimerRef.current = null;
-        void captureOrgSnapshotToIndexedDb(user, allowShrink);
-      }, 1500);
+        const shrink = localSnapAllowShrinkRef.current;
+        localSnapAllowShrinkRef.current = false;
+        void captureOrgSnapshotToIndexedDb(user, shrink);
+      }, allowShrink ? 300 : 1500);
     };
 
     const handleMutation = () => {
@@ -585,11 +591,19 @@ export default function App() {
       cloudBackupTimerRef.current = window.setTimeout(() => {
         cloudBackupTimerRef.current = null;
         void backupWorkspacesToCloud();
-      }, 2000);
+      }, 1200);
     };
 
     const handleExplicitDelete = () => {
+      localSnapAllowShrinkRef.current = true;
       scheduleLocalSnapshot(true);
+      if (!cloudRestoreInProgressRef.current && getActiveSuperAdminToken() && isFirebaseReadyAndSignedIn()) {
+        if (cloudBackupTimerRef.current !== null) {
+          window.clearTimeout(cloudBackupTimerRef.current);
+          cloudBackupTimerRef.current = null;
+        }
+        void backupWorkspacesToCloud();
+      }
     };
 
     const handleLocalSyncNeeded = () => {

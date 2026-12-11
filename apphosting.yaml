@@ -5,7 +5,7 @@ runConfig:
   cpu: 1
   memoryMiB: 512
   minInstances: 0
-  maxInstances: 4
+  maxInstances: 1
   concurrency: 80
 
 scripts:

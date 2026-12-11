@@ -193,6 +193,19 @@ test('purgeCachedFinanceRecords clears >500 locally-cached ledger entries and pr
   await savePersistentRecord(owner, 'api:/api/finance?projectId=ALL', {
     transactions: cachedTransactions,
   });
+  await saveFullWorkspaceSnapshot(owner, {
+    format: 'impactmis-org-backup-v1',
+    exportedAt: new Date().toISOString(),
+    organizationId: 'org_bulk_purge',
+    organizationName: 'Bulk Purge Org',
+    organizationSlug: 'bulk-purge',
+    totalRows: 651,
+    tableCounts: { projects: 1, financial_transactions: 650 },
+    chunks: [
+      { tableName: 'projects', rowCount: 1, rows: [{ id: 'prj_1', name: 'P1' }] },
+      { tableName: 'financial_transactions', rowCount: 650, rows: cachedTransactions },
+    ],
+  });
 
   await purgeCachedFinanceRecords(owner, {
     transactionIds: cachedTransactions.map((t) => t.id),
@@ -205,6 +218,12 @@ test('purgeCachedFinanceRecords clears >500 locally-cached ledger entries and pr
   );
   assert.ok(afterPurge);
   assert.equal(afterPurge.value.transactions.length, 0);
+
+  const afterSnap = await loadFullWorkspaceSnapshot(owner);
+  assert.ok(afterSnap);
+  assert.equal(afterSnap.tableCounts.financial_transactions ?? 0, 0);
+  assert.equal(afterSnap.tableCounts.projects, 1);
+  assert.equal(afterSnap.operationalRows, 1);
 
   const tombstones = await getExplicitDeletions(owner);
   assert.equal(tombstones.size, 650);

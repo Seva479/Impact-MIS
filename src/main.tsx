@@ -11,6 +11,14 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
     hasReloadedForSw = true;
     window.location.reload();
   });
+  void navigator.serviceWorker
+    .getRegistrations()
+    .then((regs) => {
+      for (const reg of regs) {
+        void reg.update().catch(() => {});
+      }
+    })
+    .catch(() => {});
 }
 
 createRoot(document.getElementById('root')!).render(

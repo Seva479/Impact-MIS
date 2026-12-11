@@ -1460,7 +1460,7 @@ apiRouter.post('/cloudsql/workspace/sync', requireFirebaseAuth, async (req: Auth
       fbUser.email ?? '',
       fbUser.name ?? null
     );
-    const { chunks, totalRows } = exportWorkspaceChunks(db);
+    const { chunks, totalRows } = exportWorkspaceChunks(db, { excludePrivateDriveOrgs: false });
     await saveWorkspaceSnapshotToPg(
       JSON.stringify(chunks),
       totalRows,
