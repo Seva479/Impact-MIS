@@ -139,6 +139,7 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
     title: string;
     description: string;
   } | null>(null);
+  const [manageDeleteOpen, setManageDeleteOpen] = useState(false);
 
   // Auto-Default Finance Entry Form state (supports Expenditure, Grant, and Income + UC Budget Head)
   const [expForm, setExpForm] = useState({
@@ -797,6 +798,15 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
           >
             <Upload className="h-3.5 w-3.5" />
             Upload Excel Data
+          </button>
+          <button
+            type="button"
+            disabled={deleting}
+            onClick={() => setManageDeleteOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-bold text-red-700 hover:bg-red-100 disabled:opacity-50 whitespace-nowrap transition-colors cursor-pointer"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Delete Data
           </button>
         </div>
       </div>
@@ -1500,7 +1510,9 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
                   <th className="px-4 py-3 font-semibold text-right">Utilized</th>
                   <th className="px-4 py-3 font-semibold text-right">Balance</th>
                   <th className="px-4 py-3 font-semibold text-right">Burn %</th>
-                  <th className="px-4 py-3 font-semibold text-right">Actions</th>
+                  <th className="sticky right-0 bg-emerald-50 px-4 py-3 font-semibold text-right border-l border-emerald-100">
+                    Actions
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -1548,13 +1560,13 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
                       <td className="px-4 py-3 text-right tabular-nums font-bold text-emerald-950">
                         {g.burnRatePct}%
                       </td>
-                      <td className="px-4 py-3 text-right">
+                      <td className="sticky right-0 bg-white px-4 py-3 text-right border-l border-slate-100">
                         <button
                           type="button"
                           disabled={deleting}
                           aria-label={`Delete grant ${g.name}`}
                           onClick={() => openSingleGrantDelete(g)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 transition-colors"
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 transition-colors cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                           Delete
@@ -1649,7 +1661,9 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
                   <th className="px-4 py-3 font-semibold">Mode &amp; Bill</th>
                   <th className="px-4 py-3 font-semibold">Workflow Stage</th>
                   <th className="px-4 py-3 font-semibold text-right">Amount (INR)</th>
-                  <th className="px-4 py-3 font-semibold text-right">Actions</th>
+                  <th className="sticky right-0 bg-emerald-50 px-4 py-3 font-semibold text-right border-l border-emerald-100">
+                    Actions
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -1757,13 +1771,13 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
                       >
                         {tx.type === 'EXPENDITURE' ? '-' : '+'}₹{tx.amount.toLocaleString('en-IN')}
                       </td>
-                      <td className="px-4 py-3 text-right">
+                      <td className="sticky right-0 bg-white px-4 py-3 text-right border-l border-slate-100">
                         <button
                           type="button"
                           disabled={deleting}
                           aria-label={`Delete entry ${tx.voucherNumber || tx.budgetHead || tx.category}`}
                           onClick={() => openSingleTxDelete(tx)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 transition-colors"
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 transition-colors cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                           Delete
@@ -1804,6 +1818,132 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
           void loadAll();
         }}
       />
+
+      {manageDeleteOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="manage-finance-delete-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-emerald-950/60 p-4"
+        >
+          <div className="w-full max-w-lg rounded-2xl border border-red-200 bg-white p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="rounded-xl bg-red-50 p-2.5 text-red-600 shrink-0">
+                  <Trash2 className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2
+                    id="manage-finance-delete-title"
+                    className="text-base font-bold text-slate-900"
+                  >
+                    Delete Uploaded Finance Data
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Remove uploaded or recorded Grants and Expenditure/Ledger entries individually or in bulk.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close delete data dialog"
+                onClick={() => setManageDeleteOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-bold text-slate-900">
+                    Ledger &amp; Expenditure Entries ({transactions.length})
+                  </div>
+                  <div className="text-xs text-slate-500">
+                    All uploaded Income, Grant receipts, and Expenditure vouchers
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManageDeleteOpen(false);
+                      setSubTab('ledger');
+                    }}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Select Rows
+                  </button>
+                  <button
+                    type="button"
+                    disabled={transactions.length === 0 || deleting}
+                    onClick={() => {
+                      setManageDeleteOpen(false);
+                      openBulkTxDelete(
+                        transactions.map((tx) => tx.id),
+                        true
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-40 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete All ({transactions.length})
+                  </button>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-bold text-slate-900">
+                    Grant Master Allocations ({visibleGrants.length})
+                  </div>
+                  <div className="text-xs text-slate-500">
+                    Sanctioned grants &amp; donor budget allocations
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManageDeleteOpen(false);
+                      setSubTab('grants');
+                    }}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Select Rows
+                  </button>
+                  <button
+                    type="button"
+                    disabled={visibleGrants.length === 0 || deleting}
+                    onClick={() => {
+                      setManageDeleteOpen(false);
+                      openBulkGrantsDelete(
+                        visibleGrants.map((g) => g.id),
+                        true
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-40 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete All ({visibleGrants.length})
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setManageDeleteOpen(false)}
+                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {deleteConfirm && (
         <div
