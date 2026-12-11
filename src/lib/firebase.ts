@@ -102,6 +102,7 @@ export function handleFirestoreError(
 }
 
 export async function testConnection() {
+  if (!firestoreDatabaseId) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {

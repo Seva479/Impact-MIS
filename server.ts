@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
-import { apiRouter } from './server/routes.ts';
+import { apiRouter, flushCloudSqlSnapshotNow } from './server/routes.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -68,9 +68,23 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`ImpactMIS server running on http://0.0.0.0:${PORT}`);
   });
+
+  const gracefulShutdown = (signal: string) => {
+    console.log(`Received ${signal}, flushing durable workspace snapshot before exit...`);
+    void Promise.race([
+      flushCloudSqlSnapshotNow({ allowShrink: false }),
+      new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+    ]).finally(() => {
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 1000).unref();
+    });
+  };
+
+  process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

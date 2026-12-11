@@ -90,6 +90,12 @@ export function buildScopedStorageKey(ownerId: string, key: string): string {
   return `impactmis_data_${cleanOwner}::${cleanKey}`;
 }
 
+export function buildLegacyScopedStorageKey(ownerId: string, key: string): string {
+  const cleanOwner = String(ownerId || 'anonymous').trim();
+  const cleanKey = String(key || 'default').trim();
+  return `${cleanOwner}::${cleanKey}`;
+}
+
 export function getActiveDataOwnerId(user?: AuthUser | null): string {
   if (user) {
     return user.organizationId ? `org:${user.organizationId}` : `usr:${user.id}`;
@@ -572,7 +578,22 @@ export async function loadPersistentRecord<T>(
   key: string
 ): Promise<PersistentEnvelope<T> | null> {
   try {
-    return await activeDriver.get<T>(buildScopedStorageKey(ownerId, key));
+    const primaryKey = buildScopedStorageKey(ownerId, key);
+    const primary = await activeDriver.get<T>(primaryKey);
+    if (primary) return primary;
+
+    // Seamless backward-compatible fallback for records saved under the pre-prefix key format
+    const legacyKey = buildLegacyScopedStorageKey(ownerId, key);
+    const legacy = await activeDriver.get<T>(legacyKey);
+    if (legacy) {
+      const migrated: PersistentEnvelope<T> = {
+        ...legacy,
+        storageKey: primaryKey,
+      };
+      void activeDriver.put(migrated).catch(() => {});
+      return migrated;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -660,6 +681,7 @@ export async function deletePersistentRecordExplicitly(
   key: string
 ): Promise<void> {
   await activeDriver.delete(buildScopedStorageKey(ownerId, key));
+  await activeDriver.delete(buildLegacyScopedStorageKey(ownerId, key));
   notifyVaultUpdated(ownerId, key);
 }
 

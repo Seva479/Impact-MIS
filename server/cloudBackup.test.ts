@@ -218,11 +218,18 @@ test('GOOGLE_DRIVE_ONLY organizations are strictly excluded from central Firebas
   assert.equal(isOrgPrivateDriveOnly(sourceDb, 'org_private'), true);
   assert.equal(isOrgPrivateDriveOnly(sourceDb, 'org_cloud'), false);
 
-  // 1. Central Firebase / Cloud SQL export MUST NOT contain any rows from org_private
+  // 1. Central Firebase Firestore export MUST NOT contain any rows from org_private
   const centralExport = exportWorkspaceChunks(sourceDb);
   const centralNgoIds = new Set(centralExport.chunks.map((c) => c.ngoId));
   assert.equal(centralNgoIds.has('org_private'), false);
   assert.equal(centralNgoIds.has('org_cloud'), true);
+
+  // 1b. Durable Cloud SQL server backing store export (excludePrivateDriveOrgs: false)
+  // MUST include ALL organizations so ephemeral container restarts NEVER wipe NGO data!
+  const durableServerExport = exportWorkspaceChunks(sourceDb, { excludePrivateDriveOrgs: false });
+  const durableNgoIds = new Set(durableServerExport.chunks.map((c) => c.ngoId));
+  assert.equal(durableNgoIds.has('org_private'), true);
+  assert.equal(durableNgoIds.has('org_cloud'), true);
 
   // 2. Single-NGO export for org_private exports ONLY org_private rows
   const privBundle = exportOrganizationBackup(sourceDb, 'org_private');

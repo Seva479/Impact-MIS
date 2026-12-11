@@ -69,27 +69,93 @@ export const apiRouter = express.Router();
 let pgHydrationPromise: Promise<void> | null = null;
 let pgHydratedOnce = false;
 let pgSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let pgLastSavedOperationalRows = 0;
+let pgPendingAllowShrink = false;
+let pgFlushInFlight: Promise<void> | null = null;
 
-function scheduleCloudSqlSnapshotSync() {
+function countOperationalRowsInChunks(
+  chunks: Array<{ tableName?: string; rows?: unknown[]; rowCount?: number }>
+): number {
+  let count = 0;
+  for (const chunk of chunks) {
+    const tbl = String(chunk?.tableName ?? '');
+    if (!tbl || tbl === 'organizations' || tbl === 'users') continue;
+    const rowsLen = Array.isArray(chunk.rows) ? chunk.rows.length : Number(chunk.rowCount ?? 0);
+    if (Number.isFinite(rowsLen) && rowsLen > 0) {
+      count += rowsLen;
+    }
+  }
+  return count;
+}
+
+export async function flushCloudSqlSnapshotNow(
+  options: { allowShrink?: boolean } = {}
+): Promise<void> {
   if (!isCloudSqlEnabled()) return;
+  if (pgSyncTimer) {
+    clearTimeout(pgSyncTimer);
+    pgSyncTimer = null;
+  }
+  const allowShrink = Boolean(options.allowShrink || pgPendingAllowShrink);
+  pgPendingAllowShrink = false;
+
+  const runFlush = async () => {
+    try {
+      // Wait for initial Cloud SQL hydration before writing back so a cold container
+      // NEVER overwrites existing Cloud SQL rows with an unhydrated SQLite snapshot.
+      if (pgHydrationPromise) {
+        await pgHydrationPromise;
+      }
+      // CRITICAL: The server's own Cloud SQL PostgreSQL database is the durable backing store
+      // for SQLite across container restarts — it MUST persist ALL organizations
+      // (including GOOGLE_DRIVE_ONLY NGOs). Only central Firebase Firestore export excludes them.
+      const { chunks, totalRows } = exportWorkspaceChunks(db, {
+        excludePrivateDriveOrgs: false,
+      });
+      if (chunks.length === 0) return;
+
+      const operationalRows = countOperationalRowsInChunks(chunks);
+      // SAFETY GUARD: Never overwrite a non-empty Cloud SQL snapshot with 0 operational rows
+      // unless an explicit user DELETE operation just occurred.
+      if (!allowShrink && pgLastSavedOperationalRows > 0 && operationalRows === 0) {
+        console.warn(
+          `[CloudSQL Guard] Refused to overwrite ${pgLastSavedOperationalRows} operational rows with empty snapshot.`
+        );
+        return;
+      }
+
+      await saveWorkspaceSnapshotToPg(JSON.stringify(chunks), totalRows);
+      pgLastSavedOperationalRows = operationalRows;
+    } catch (err) {
+      console.error('Cloud SQL snapshot sync failed:', err);
+    }
+  };
+
+  pgFlushInFlight = (pgFlushInFlight ?? Promise.resolve()).then(runFlush, runFlush);
+  await pgFlushInFlight;
+}
+
+function scheduleCloudSqlSnapshotSync(
+  options: { allowShrink?: boolean; immediate?: boolean } = {}
+) {
+  if (!isCloudSqlEnabled()) return;
+  if (options.allowShrink) {
+    pgPendingAllowShrink = true;
+  }
+  if (options.immediate) {
+    void flushCloudSqlSnapshotNow({ allowShrink: options.allowShrink });
+    return;
+  }
   if (pgSyncTimer) {
     clearTimeout(pgSyncTimer);
   }
   pgSyncTimer = setTimeout(() => {
     pgSyncTimer = null;
-    try {
-      const { chunks, totalRows } = exportWorkspaceChunks(db);
-      if (chunks.length === 0) return;
-      void saveWorkspaceSnapshotToPg(JSON.stringify(chunks), totalRows).catch((err) => {
-        console.error('Background Cloud SQL snapshot sync failed:', err);
-      });
-    } catch (err) {
-      console.error('Failed to prepare Cloud SQL snapshot:', err);
-    }
-  }, 800);
+    void flushCloudSqlSnapshotNow();
+  }, 200);
 }
 
-// Lazy one-time hydration on first incoming API request (no eager startup probe, no retry loops)
+// One-time startup hydration from Cloud SQL PostgreSQL before serving any API traffic
 apiRouter.use(async (req, res, next) => {
   if (isCloudSqlEnabled() && !pgHydratedOnce) {
     if (!pgHydrationPromise) {
@@ -97,11 +163,25 @@ apiRouter.use(async (req, res, next) => {
       pgHydrationPromise = (async () => {
         try {
           const snap = await loadWorkspaceSnapshotFromPg('primary');
+          let remoteChunks: Array<{ tableName?: string; rows?: unknown[]; rowCount?: number }> = [];
           if (snap?.chunksJson) {
             const parsed = JSON.parse(snap.chunksJson);
             if (Array.isArray(parsed) && parsed.length > 0) {
+              remoteChunks = parsed;
+              pgLastSavedOperationalRows = countOperationalRowsInChunks(remoteChunks);
               restoreWorkspaceChunks(db, parsed);
             }
+          }
+          // If SQLite already has data (e.g. first sync after upgrading from GOOGLE_DRIVE_ONLY exclusion)
+          // while Cloud SQL has fewer rows, immediately seed Cloud SQL so restarts never lose it!
+          const localExport = exportWorkspaceChunks(db, { excludePrivateDriveOrgs: false });
+          const localOpRows = countOperationalRowsInChunks(localExport.chunks);
+          if (
+            localExport.chunks.length > 0 &&
+            (remoteChunks.length === 0 || localOpRows > pgLastSavedOperationalRows)
+          ) {
+            await saveWorkspaceSnapshotToPg(JSON.stringify(localExport.chunks), localExport.totalRows);
+            pgLastSavedOperationalRows = localOpRows;
           }
         } catch (err) {
           console.error('Lazy Cloud SQL hydration skipped:', err);
@@ -115,13 +195,15 @@ apiRouter.use(async (req, res, next) => {
   if (
     isCloudSqlEnabled() &&
     ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) &&
-    !req.path.startsWith('/cloud-backup/restore') &&
+    !req.path.startsWith('/auth/login') &&
     !req.path.startsWith('/auth/logout') &&
+    !req.path.startsWith('/auth/refresh') &&
+    !req.path.startsWith('/auth/firebase-') &&
     !req.path.startsWith('/cloudsql/')
   ) {
     res.on('finish', () => {
       if (res.statusCode >= 200 && res.statusCode < 400) {
-        scheduleCloudSqlSnapshotSync();
+        scheduleCloudSqlSnapshotSync({ allowShrink: method === 'DELETE' });
       }
     });
   }
@@ -721,7 +803,15 @@ apiRouter.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
   res.json({ user: req.authUser });
 });
 
-apiRouter.post('/auth/logout', (req, res) => {
+apiRouter.post('/auth/logout', async (req, res) => {
+  // Flush any pending workspace mutations to Cloud SQL BEFORE ending the session
+  // (logout NEVER deletes user data; it only clears auth tokens/cookies)
+  if (isCloudSqlEnabled()) {
+    await Promise.race([
+      flushCloudSqlSnapshotNow({ allowShrink: false }),
+      new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+    ]);
+  }
   const header = req.headers.authorization;
   if (header && header.startsWith('Bearer ')) {
     revokeSessionToken(header.slice('Bearer '.length).trim());
@@ -1037,11 +1127,13 @@ apiRouter.get(
   requireRole(['SUPER_ADMIN']),
   (_req: AuthedRequest, res) => {
     try {
-      const { chunks, totalRows } = exportWorkspaceChunks(db);
-      if (isCloudSqlEnabled() && chunks.length > 0) {
-        void saveWorkspaceSnapshotToPg(JSON.stringify(chunks), totalRows).catch((err) => {
-          console.error('Cloud SQL mirror save failed:', err);
-        });
+      // Keep GOOGLE_DRIVE_ONLY NGOs excluded from Super Admin's central Firebase Firestore export
+      const { chunks, totalRows } = exportWorkspaceChunks(db, {
+        excludePrivateDriveOrgs: true,
+      });
+      // Mirror the FULL workspace (all orgs) into the app's own durable Cloud SQL backing store
+      if (isCloudSqlEnabled()) {
+        scheduleCloudSqlSnapshotSync({ immediate: true });
       }
       res.json({
         ok: true,
@@ -1060,7 +1152,7 @@ apiRouter.get(
 apiRouter.post(
   '/cloud-backup/restore',
   requireRole(['SUPER_ADMIN']),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const rawChunks = req.body?.chunks;
     if (!Array.isArray(rawChunks)) {
       res.status(400).json({ error: 'Expected chunks array for cloud restore' });
@@ -1073,10 +1165,7 @@ apiRouter.post(
     try {
       const result = restoreWorkspaceChunks(db, rawChunks);
       if (isCloudSqlEnabled() && rawChunks.length > 0) {
-        const { chunks, totalRows } = exportWorkspaceChunks(db);
-        void saveWorkspaceSnapshotToPg(JSON.stringify(chunks), totalRows).catch((err) => {
-          console.error('Cloud SQL snapshot update after restore failed:', err);
-        });
+        await flushCloudSqlSnapshotNow({ allowShrink: false });
       }
       res.json({
         ok: true,
@@ -1283,7 +1372,7 @@ apiRouter.get(
 apiRouter.post(
   '/org-backup/restore',
   requireRole(['NGO_ADMIN', 'DIRECTOR', 'PROGRAM_MANAGER']),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const orgId = req.authUser!.organizationId;
     if (!orgId) {
       res.status(403).json({ error: 'Organization context missing' });
@@ -1325,6 +1414,9 @@ apiRouter.post(
         }),
         new Date().toISOString()
       );
+      if (isCloudSqlEnabled()) {
+        await flushCloudSqlSnapshotNow({ allowShrink: false });
+      }
       res.json({ ok: true, ...result });
     } catch (err) {
       console.error('NGO backup restore failed:', err);

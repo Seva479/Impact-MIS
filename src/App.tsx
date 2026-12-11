@@ -788,30 +788,48 @@ export default function App() {
     setReLoginModalOpen(false);
     setAdminBackup(null);
     setActiveDataOwnerId(nextUser);
-    if (nextUser.role === 'SUPER_ADMIN') {
-      setRestoringSession(true);
-      cloudRestoredRef.current = false;
-      try {
+    setRestoringSession(true);
+    try {
+      if (nextUser.role === 'SUPER_ADMIN') {
+        cloudRestoredRef.current = false;
         await Promise.race([
           restoreWorkspacesFromCloudIfNeeded(getAuthToken()),
           new Promise<void>((resolve) => window.setTimeout(resolve, 4500)),
         ]);
-      } finally {
-        setRestoringSession(false);
+      } else if (canSyncOrgSnapshot(nextUser)) {
+        // Reconcile local IndexedDB <-> server BEFORE mounting views so the very first render
+        // shows complete persisted data with zero empty flash!
+        await Promise.race([
+          reconcileWorkspaceOnLogin(nextUser, { showWelcomeBack: true }),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 3500)),
+        ]);
       }
+    } finally {
+      setRestoringSession(false);
     }
     setUser(nextUser);
     const nextRoute = defaultRouteFor(nextUser);
     setActiveRoute(nextRoute);
     saveLastProfileMeta(nextUser, nextRoute);
-    void reconcileWorkspaceOnLogin(nextUser, { showWelcomeBack: true });
+    setCloudSyncRevision((prev) => prev + 1);
+    if (nextUser.role === 'SUPER_ADMIN' || !canSyncOrgSnapshot(nextUser)) {
+      void reconcileWorkspaceOnLogin(nextUser, { showWelcomeBack: true });
+    }
   }
 
-  function handleReAuthenticated(reAuthUser: AuthUser) {
+  async function handleReAuthenticated(reAuthUser: AuthUser) {
     setSessionExpired(false);
     setReLoginModalOpen(false);
     setSessionNotice(null);
     setActiveDataOwnerId(reAuthUser);
+    if (canSyncOrgSnapshot(reAuthUser)) {
+      await Promise.race([
+        reconcileWorkspaceOnLogin(reAuthUser, { showWelcomeBack: true }),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 3000)),
+      ]);
+    } else {
+      void reconcileWorkspaceOnLogin(reAuthUser, { showWelcomeBack: true });
+    }
     const isSameUser = userRef.current?.id === reAuthUser.id;
     const nextRoute =
       isSameUser && canAccessRoute(reAuthUser, activeRoute)
@@ -822,7 +840,6 @@ export default function App() {
     saveLastProfileMeta(reAuthUser, nextRoute);
     setCloudSyncRevision((prev) => prev + 1);
     window.dispatchEvent(new Event('impactmis:submissions-updated'));
-    void reconcileWorkspaceOnLogin(reAuthUser, { showWelcomeBack: true });
   }
 
   function handleStartImpersonation(targetUser: AuthUser, targetToken: string) {
@@ -834,20 +851,34 @@ export default function App() {
         returnRoute: user.role === 'SUPER_ADMIN' ? 'super-admin' : 'staff',
       });
     }
+    // CRITICAL: Switch active IndexedDB data owner immediately to the impersonated NGO!
+    setActiveDataOwnerId(targetUser);
     setAuthToken(targetToken);
+    const nextRoute = defaultRouteFor(targetUser);
     setUser(targetUser);
-    setActiveRoute(defaultRouteFor(targetUser));
+    setActiveRoute(nextRoute);
+    saveLastProfileMeta(targetUser, nextRoute);
     setMobileMenuOpen(false);
+    void reconcileWorkspaceOnLogin(targetUser, { showWelcomeBack: false });
   }
 
-  function handleReturnToAdmin() {
+  async function handleReturnToAdmin() {
     if (!adminBackup) return;
+    // Flush the impersonated NGO's latest snapshot into IndexedDB BEFORE switching back!
+    if (userRef.current && canSyncOrgSnapshot(userRef.current)) {
+      await Promise.race([
+        captureOrgSnapshotToIndexedDb(userRef.current, false),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 2000)),
+      ]);
+    }
     if (adminBackup.user.role === 'SUPER_ADMIN' && adminBackup.token) {
       void backupWorkspacesToCloud(adminBackup.token);
     }
+    setActiveDataOwnerId(adminBackup.user);
     setAuthToken(adminBackup.token);
     setUser(adminBackup.user);
     setActiveRoute(adminBackup.returnRoute);
+    saveLastProfileMeta(adminBackup.user, adminBackup.returnRoute);
     setAdminBackup(null);
     setMobileMenuOpen(false);
   }
@@ -873,7 +904,10 @@ export default function App() {
       ]);
     }
     cloudRestoredRef.current = false;
-    void apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    await Promise.race([
+      apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {}),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
+    ]);
     // CRITICAL: Clear ONLY authentication tokens & session pointers.
     // NEVER clear IndexedDB (ImpactMIS_PersistentVault) or user data on logout!
     setAuthToken(null);

@@ -156,3 +156,25 @@ test('data is ONLY removed when explicit delete functions are called and stays i
   assert.equal((await listPersistentRecordsForOwner(ownerA)).length, 0);
   assert.equal((await listPersistentRecordsForOwner(ownerB)).length, 1);
 });
+
+test('loadPersistentRecord seamlessly recovers records written under legacy unprefixed storage keys', async () => {
+  const driver = createMemoryStorageDriver();
+  setPersistentStorageDriverForTests(driver);
+
+  const owner = 'org:org_sarathi';
+  await driver.put({
+    storageKey: `${owner}::api:/api/projects`,
+    ownerId: owner,
+    key: 'api:/api/projects',
+    value: { projects: [{ id: 'p_legacy', name: 'Legacy Saved Project' }] },
+    updatedAt: '2026-12-10T00:00:00.000Z',
+  });
+
+  const recovered = await loadPersistentRecord<{ projects: Array<{ id: string; name: string }> }>(
+    owner,
+    'api:/api/projects'
+  );
+  assert.ok(recovered);
+  assert.equal(recovered.value.projects.length, 1);
+  assert.equal(recovered.value.projects[0].name, 'Legacy Saved Project');
+});
