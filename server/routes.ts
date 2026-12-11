@@ -203,7 +203,8 @@ apiRouter.use(async (req, res, next) => {
   ) {
     res.on('finish', () => {
       if (res.statusCode >= 200 && res.statusCode < 400) {
-        scheduleCloudSqlSnapshotSync({ allowShrink: method === 'DELETE' });
+        const isDeleteOp = method === 'DELETE' || req.path.endsWith('/bulk-delete');
+        scheduleCloudSqlSnapshotSync({ allowShrink: isDeleteOp });
       }
     });
   }

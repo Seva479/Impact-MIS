@@ -23,8 +23,7 @@ import {
 import { apiFetch, fileToBase64 } from '../../lib/api';
 import {
   getActiveDataOwnerId,
-  recordExplicitDeletion,
-  recordExplicitDeletions,
+  purgeCachedFinanceRecords,
 } from '../../lib/persistentDataStore';
 import { saveGrantUcMetadataInFirestore } from '../../lib/firestoreService';
 import { useI18n } from '../../lib/i18n';
@@ -140,6 +139,7 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const [deleteConfirm, setDeleteConfirm] = useState<{
     kind: 'grant' | 'grants_bulk' | 'tx' | 'tx_bulk';
     ids: string[];
+    allMode?: boolean;
     title: string;
     description: string;
   } | null>(null);
@@ -498,6 +498,7 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
     setDeleteConfirm({
       kind: 'grants_bulk',
       ids,
+      allMode,
       title: allMode ? `Delete All ${ids.length} Grant(s)?` : `Delete ${ids.length} Selected Grant(s)?`,
       description: `This permanently removes ${ids.length} grant configuration(s) from Grant Master.`,
     });
@@ -520,6 +521,7 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
     setDeleteConfirm({
       kind: 'tx_bulk',
       ids,
+      allMode,
       title: allMode
         ? `Delete All ${ids.length} Shown Ledger Entries?`
         : `Delete ${ids.length} Selected Ledger Entries?`,
@@ -536,84 +538,145 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
     try {
       if (deleteConfirm.kind === 'grant') {
         const grantId = deleteConfirm.ids[0];
-        const res = await apiFetch<{ ok: boolean; id: string; deletedTxIds?: string[] }>(
-          `/api/grants/${grantId}?deleteLinkedTransactions=${deleteLinkedTx ? 'true' : 'false'}`,
-          { method: 'DELETE' }
-        );
-        await recordExplicitDeletions(ownerId, [grantId, ...(res.deletedTxIds ?? [])]).catch(
-          () => {}
-        );
+        let deletedTxIds: string[] = [];
+        try {
+          const res = await apiFetch<{ ok: boolean; id: string; deletedTxIds?: string[] }>(
+            `/api/grants/${grantId}?deleteLinkedTransactions=${deleteLinkedTx ? 'true' : 'false'}`,
+            { method: 'DELETE' }
+          );
+          deletedTxIds = res.deletedTxIds ?? [];
+        } catch (err) {
+          // If the grant only existed in local cache (already gone on server), still purge it locally
+          const msg = err instanceof Error ? err.message : '';
+          if (!msg.toLowerCase().includes('not found')) throw err;
+        }
+        await purgeCachedFinanceRecords(ownerId, {
+          grantIds: [grantId],
+          transactionIds: deletedTxIds,
+        }).catch(() => {});
         setSelectedGrantIds((prev) => prev.filter((id) => id !== grantId));
         if (expForm.grantId === grantId) {
           setExpForm((prev) => ({ ...prev, grantId: '' }));
         }
         setNotice(
-          res.deletedTxIds && res.deletedTxIds.length > 0
-            ? `Grant and ${res.deletedTxIds.length} linked ledger entry(s) permanently deleted.`
+          deletedTxIds.length > 0
+            ? `Grant and ${deletedTxIds.length} linked ledger entry(s) permanently deleted.`
             : 'Grant permanently deleted.'
         );
       } else if (deleteConfirm.kind === 'grants_bulk') {
-        const batchSize = 500;
-        let totalDeletedGrants = 0;
-        const allDeletedGrantIds: string[] = [];
-        const allDeletedTxIds: string[] = [];
-        for (let i = 0; i < deleteConfirm.ids.length; i += batchSize) {
-          const chunk = deleteConfirm.ids.slice(i, i + batchSize);
+        let serverDeletedGrants = 0;
+        const allDeletedGrantIds = new Set<string>(deleteConfirm.ids);
+        const allDeletedTxIds = new Set<string>();
+        if (deleteConfirm.allMode) {
           const res = await apiFetch<{
             ok: boolean;
             deletedCount: number;
             deletedGrantIds: string[];
             deletedTxIds?: string[];
-          }>('/api/grants/bulk', {
-            method: 'DELETE',
+          }>('/api/grants/bulk-delete', {
+            method: 'POST',
             body: JSON.stringify({
-              ids: chunk,
+              deleteAll: true,
               deleteLinkedTransactions: deleteLinkedTx,
             }),
           });
-          totalDeletedGrants += res.deletedCount ?? chunk.length;
-          allDeletedGrantIds.push(...(res.deletedGrantIds ?? chunk));
-          allDeletedTxIds.push(...(res.deletedTxIds ?? []));
+          serverDeletedGrants = res.deletedCount ?? 0;
+          for (const gid of res.deletedGrantIds ?? []) allDeletedGrantIds.add(gid);
+          for (const txId of res.deletedTxIds ?? []) allDeletedTxIds.add(txId);
+        } else {
+          const batchSize = 500;
+          for (let i = 0; i < deleteConfirm.ids.length; i += batchSize) {
+            const chunk = deleteConfirm.ids.slice(i, i + batchSize);
+            const res = await apiFetch<{
+              ok: boolean;
+              deletedCount: number;
+              deletedGrantIds: string[];
+              deletedTxIds?: string[];
+            }>('/api/grants/bulk-delete', {
+              method: 'POST',
+              body: JSON.stringify({
+                ids: chunk,
+                deleteLinkedTransactions: deleteLinkedTx,
+              }),
+            });
+            serverDeletedGrants += res.deletedCount ?? 0;
+            for (const gid of res.deletedGrantIds ?? []) allDeletedGrantIds.add(gid);
+            for (const txId of res.deletedTxIds ?? []) allDeletedTxIds.add(txId);
+          }
         }
-        await recordExplicitDeletions(ownerId, [...allDeletedGrantIds, ...allDeletedTxIds]).catch(
-          () => {}
-        );
+        await purgeCachedFinanceRecords(ownerId, {
+          grantIds: Array.from(allDeletedGrantIds),
+          transactionIds: Array.from(allDeletedTxIds),
+          deleteAllGrants: Boolean(deleteConfirm.allMode),
+          deleteAllTransactions: Boolean(deleteConfirm.allMode && deleteLinkedTx),
+        }).catch(() => {});
         setSelectedGrantIds([]);
         if (deleteConfirm.ids.includes(expForm.grantId)) {
           setExpForm((prev) => ({ ...prev, grantId: '' }));
         }
+        const effectiveDeletedGrants = Math.max(serverDeletedGrants, deleteConfirm.ids.length);
         setNotice(
-          allDeletedTxIds.length > 0
-            ? `Deleted ${totalDeletedGrants} grant(s) and ${allDeletedTxIds.length} linked ledger entry(s).`
-            : `Deleted ${totalDeletedGrants} grant(s) permanently.`
+          allDeletedTxIds.size > 0
+            ? `Deleted ${effectiveDeletedGrants} grant(s) and ${allDeletedTxIds.size} linked ledger entry(s).`
+            : `Deleted ${effectiveDeletedGrants} grant(s) permanently.`
         );
       } else if (deleteConfirm.kind === 'tx') {
         const txId = deleteConfirm.ids[0];
-        await apiFetch(`/api/finance/${txId}`, { method: 'DELETE' });
-        await recordExplicitDeletion(ownerId, txId).catch(() => {});
+        try {
+          await apiFetch(`/api/finance/${txId}`, { method: 'DELETE' });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '';
+          if (!msg.toLowerCase().includes('not found')) throw err;
+        }
+        await purgeCachedFinanceRecords(ownerId, { transactionIds: [txId] }).catch(() => {});
         setSelectedTxIds((prev) => prev.filter((id) => id !== txId));
         setNotice('Ledger entry permanently deleted.');
       } else if (deleteConfirm.kind === 'tx_bulk') {
-        const batchSize = 500;
-        let totalDeleted = 0;
-        const allDeletedIds: string[] = [];
-        for (let i = 0; i < deleteConfirm.ids.length; i += batchSize) {
-          const chunk = deleteConfirm.ids.slice(i, i + batchSize);
+        let serverDeleted = 0;
+        const allDeletedIds = new Set<string>(deleteConfirm.ids);
+        const isUnfilteredAll =
+          Boolean(deleteConfirm.allMode) &&
+          typeFilter === 'ALL' &&
+          (projectFilter === 'ALL' || deleteConfirm.ids.length === transactions.length);
+
+        if (isUnfilteredAll) {
           const res = await apiFetch<{
             ok: boolean;
             deletedCount: number;
             deletedIds: string[];
-          }>('/api/finance/bulk', {
-            method: 'DELETE',
-            body: JSON.stringify({ ids: chunk }),
+          }>('/api/finance/bulk-delete', {
+            method: 'POST',
+            body: JSON.stringify({
+              deleteAll: true,
+              projectId: projectFilter,
+            }),
           });
-          totalDeleted += res.deletedCount ?? chunk.length;
-          allDeletedIds.push(...(res.deletedIds ?? chunk));
+          serverDeleted = res.deletedCount ?? 0;
+          for (const txId of res.deletedIds ?? []) allDeletedIds.add(txId);
+        } else {
+          const batchSize = 500;
+          for (let i = 0; i < deleteConfirm.ids.length; i += batchSize) {
+            const chunk = deleteConfirm.ids.slice(i, i + batchSize);
+            const res = await apiFetch<{
+              ok: boolean;
+              deletedCount: number;
+              deletedIds: string[];
+            }>('/api/finance/bulk-delete', {
+              method: 'POST',
+              body: JSON.stringify({ ids: chunk }),
+            });
+            serverDeleted += res.deletedCount ?? 0;
+            for (const txId of res.deletedIds ?? []) allDeletedIds.add(txId);
+          }
         }
-        await recordExplicitDeletions(ownerId, allDeletedIds).catch(() => {});
+        await purgeCachedFinanceRecords(ownerId, {
+          transactionIds: Array.from(allDeletedIds),
+          deleteAllTransactions: isUnfilteredAll && projectFilter === 'ALL',
+        }).catch(() => {});
         setSelectedTxIds([]);
+        const effectiveDeleted = Math.max(serverDeleted, deleteConfirm.ids.length);
         setNotice(
-          `Deleted ${totalDeleted} ledger entr${totalDeleted === 1 ? 'y' : 'ies'} permanently.`
+          `Deleted ${effectiveDeleted} ledger entr${effectiveDeleted === 1 ? 'y' : 'ies'} permanently.`
         );
       }
       setDeleteConfirm(null);

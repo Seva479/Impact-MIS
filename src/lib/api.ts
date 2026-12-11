@@ -172,10 +172,13 @@ export async function apiFetch<T = unknown>(
     !url.startsWith('/api/cloud-backup/') &&
     !url.startsWith('/api/org-backup/')
   ) {
-    if (method === 'DELETE') {
-      const deletedId = extractDeletedRecordIdFromUrl(url);
-      if (deletedId) {
-        await recordExplicitDeletion(getActiveDataOwnerId(), deletedId).catch(() => {});
+    const isExplicitDelete = method === 'DELETE' || url.split('?')[0].endsWith('/bulk-delete');
+    if (isExplicitDelete) {
+      if (method === 'DELETE') {
+        const deletedId = extractDeletedRecordIdFromUrl(url);
+        if (deletedId && deletedId !== 'bulk') {
+          await recordExplicitDeletion(getActiveDataOwnerId(), deletedId).catch(() => {});
+        }
       }
       window.dispatchEvent(new Event('impactmis:explicit-delete'));
     }

@@ -417,7 +417,8 @@ export function mergeApiPayloads<T>(
       }
     }
 
-    const preserved = totalLocalOnly > 0 || (serverCount === 0 && localCount > 0);
+    const mergedCount = countPayloadRecords(out);
+    const preserved = totalLocalOnly > 0 || (serverCount === 0 && mergedCount > 0);
     return {
       merged: out as T,
       preservedLocalData: preserved,
@@ -630,6 +631,76 @@ export async function recordExplicitDeletions(
 
 export async function recordExplicitDeletion(ownerId: string, recordId: string): Promise<void> {
   await recordExplicitDeletions(ownerId, [recordId]);
+}
+
+/**
+ * Explicitly purges deleted finance transactions and/or grants from both the
+ * explicit-deletions tombstone list and any cached `/api/finance*` or
+ * `/api/default-forms/expenditure` payloads in IndexedDB so locally-cached rows
+ * are removed immediately and never resurrected on reload.
+ */
+export async function purgeCachedFinanceRecords(
+  ownerId: string,
+  options: {
+    transactionIds?: string[];
+    grantIds?: string[];
+    deleteAllTransactions?: boolean;
+    deleteAllGrants?: boolean;
+  }
+): Promise<void> {
+  const txIdSet = new Set(
+    (options.transactionIds ?? []).map((id) => String(id || '').trim()).filter(Boolean)
+  );
+  const grantIdSet = new Set(
+    (options.grantIds ?? []).map((id) => String(id || '').trim()).filter(Boolean)
+  );
+  const allTombstones = [...txIdSet, ...grantIdSet];
+  if (allTombstones.length > 0) {
+    await recordExplicitDeletions(ownerId, allTombstones);
+  }
+
+  const allRecords = await listPersistentRecordsForOwner(ownerId);
+  for (const env of allRecords) {
+    if (
+      env.key.startsWith('api:/api/finance') &&
+      env.value &&
+      typeof env.value === 'object' &&
+      Array.isArray((env.value as Record<string, unknown>).transactions)
+    ) {
+      const payload = env.value as { transactions: Record<string, unknown>[] };
+      const nextTransactions = options.deleteAllTransactions
+        ? []
+        : payload.transactions.filter((item) => {
+            const id = extractRecordId(item);
+            return !id || !txIdSet.has(id);
+          });
+      if (nextTransactions.length !== payload.transactions.length) {
+        await savePersistentRecord(ownerId, env.key, {
+          ...payload,
+          transactions: nextTransactions,
+        });
+      }
+    } else if (
+      env.key.startsWith('api:/api/default-forms/expenditure') &&
+      env.value &&
+      typeof env.value === 'object' &&
+      Array.isArray((env.value as Record<string, unknown>).grants)
+    ) {
+      const payload = env.value as { grants: Record<string, unknown>[] };
+      const nextGrants = options.deleteAllGrants
+        ? []
+        : payload.grants.filter((item) => {
+            const id = extractRecordId(item);
+            return !id || !grantIdSet.has(id);
+          });
+      if (nextGrants.length !== payload.grants.length) {
+        await savePersistentRecord(ownerId, env.key, {
+          ...payload,
+          grants: nextGrants,
+        });
+      }
+    }
+  }
 }
 
 export async function getExplicitDeletions(ownerId: string): Promise<Set<string>> {

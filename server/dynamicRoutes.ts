@@ -1024,31 +1024,40 @@ export function registerDynamicModuleRoutes(
     res.json({ ok: true });
   });
 
-  apiRouter.delete('/grants/bulk', requireFinanceAccess, (req: AuthedRequest, res) => {
+  const handleBulkDeleteGrants = (req: AuthedRequest, res: any) => {
     const user = req.authUser!;
     const orgId = user.organizationId!;
+    const deleteAll = Boolean(req.body?.deleteAll);
     const rawIds = req.body?.ids;
     const deleteLinkedTransactions = Boolean(req.body?.deleteLinkedTransactions);
 
-    if (!Array.isArray(rawIds) || rawIds.length === 0) {
-      res.status(400).json({ error: 'Select at least one grant to delete.' });
-      return;
-    }
-    if (rawIds.length > 50000) {
-      res.status(400).json({ error: 'Cannot delete more than 50,000 grants in a single request.' });
-      return;
-    }
+    let cleanIds: string[] = [];
+    if (deleteAll) {
+      const allGrants = db
+        .prepare(`SELECT id FROM grants WHERE organization_id = ?`)
+        .all(orgId) as { id: string }[];
+      cleanIds = allGrants.map((g) => g.id);
+    } else {
+      if (!Array.isArray(rawIds) || rawIds.length === 0) {
+        res.status(400).json({ error: 'Select at least one grant to delete.' });
+        return;
+      }
+      if (rawIds.length > 50000) {
+        res.status(400).json({ error: 'Cannot delete more than 50,000 grants in a single request.' });
+        return;
+      }
 
-    const cleanIds = Array.from(
-      new Set(
-        rawIds
-          .map((v) => String(v ?? '').trim())
-          .filter((v) => v.length > 0 && v.length <= 128)
-      )
-    );
-    if (cleanIds.length === 0) {
-      res.status(400).json({ error: 'No valid grant IDs provided.' });
-      return;
+      cleanIds = Array.from(
+        new Set(
+          rawIds
+            .map((v) => String(v ?? '').trim())
+            .filter((v) => v.length > 0 && v.length <= 128)
+        )
+      );
+      if (cleanIds.length === 0) {
+        res.status(400).json({ error: 'No valid grant IDs provided.' });
+        return;
+      }
     }
 
     const deletedGrantIds: string[] = [];
@@ -1138,7 +1147,9 @@ export function registerDynamicModuleRoutes(
       deletedGrantIds,
       deletedTxIds,
     });
-  });
+  };
+  apiRouter.delete('/grants/bulk', requireFinanceAccess, handleBulkDeleteGrants);
+  apiRouter.post('/grants/bulk-delete', requireFinanceAccess, handleBulkDeleteGrants);
 
   apiRouter.delete('/grants/:id', requireFinanceAccess, (req: AuthedRequest, res) => {
     const user = req.authUser!;
@@ -2040,30 +2051,47 @@ export function registerDynamicModuleRoutes(
     res.json({ ok: true, status });
   });
 
-  apiRouter.delete('/finance/bulk', requireFinanceAccess, (req: AuthedRequest, res) => {
+  const handleBulkDeleteFinance = (req: AuthedRequest, res: any) => {
     const user = req.authUser!;
     const orgId = user.organizationId!;
+    const deleteAll = Boolean(req.body?.deleteAll);
+    const projectId =
+      typeof req.body?.projectId === 'string' && req.body.projectId.trim() && req.body.projectId !== 'ALL'
+        ? req.body.projectId.trim()
+        : null;
     const rawIds = req.body?.ids;
 
-    if (!Array.isArray(rawIds) || rawIds.length === 0) {
-      res.status(400).json({ error: 'Select at least one ledger entry to delete.' });
-      return;
-    }
-    if (rawIds.length > 50000) {
-      res.status(400).json({ error: 'Cannot delete more than 50,000 entries in a single request.' });
-      return;
-    }
+    let cleanIds: string[] = [];
+    if (deleteAll) {
+      const rows = projectId
+        ? (db
+            .prepare(`SELECT id FROM financial_transactions WHERE organization_id = ? AND project_id = ?`)
+            .all(orgId, projectId) as { id: string }[])
+        : (db
+            .prepare(`SELECT id FROM financial_transactions WHERE organization_id = ?`)
+            .all(orgId) as { id: string }[]);
+      cleanIds = rows.map((r) => r.id);
+    } else {
+      if (!Array.isArray(rawIds) || rawIds.length === 0) {
+        res.status(400).json({ error: 'Select at least one ledger entry to delete.' });
+        return;
+      }
+      if (rawIds.length > 50000) {
+        res.status(400).json({ error: 'Cannot delete more than 50,000 entries in a single request.' });
+        return;
+      }
 
-    const cleanIds = Array.from(
-      new Set(
-        rawIds
-          .map((v) => String(v ?? '').trim())
-          .filter((v) => v.length > 0 && v.length <= 128)
-      )
-    );
-    if (cleanIds.length === 0) {
-      res.status(400).json({ error: 'No valid entry IDs provided.' });
-      return;
+      cleanIds = Array.from(
+        new Set(
+          rawIds
+            .map((v) => String(v ?? '').trim())
+            .filter((v) => v.length > 0 && v.length <= 128)
+        )
+      );
+      if (cleanIds.length === 0) {
+        res.status(400).json({ error: 'No valid entry IDs provided.' });
+        return;
+      }
     }
 
     const deletedIds: string[] = [];
@@ -2126,7 +2154,9 @@ export function registerDynamicModuleRoutes(
     }
 
     res.json({ ok: true, deletedCount: deletedIds.length, deletedIds });
-  });
+  };
+  apiRouter.delete('/finance/bulk', requireFinanceAccess, handleBulkDeleteFinance);
+  apiRouter.post('/finance/bulk-delete', requireFinanceAccess, handleBulkDeleteFinance);
 
   apiRouter.delete('/finance/:id', requireFinanceAccess, (req: AuthedRequest, res) => {
     const user = req.authUser!;

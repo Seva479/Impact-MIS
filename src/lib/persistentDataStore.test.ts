@@ -10,6 +10,7 @@ import {
   loadPersistentRecord,
   mergeApiPayloads,
   mergeRecordsByIdAndTimestamp,
+  purgeCachedFinanceRecords,
   recordExplicitDeletion,
   saveFullWorkspaceSnapshot,
   savePersistentRecord,
@@ -177,4 +178,43 @@ test('loadPersistentRecord seamlessly recovers records written under legacy unpr
   assert.ok(recovered);
   assert.equal(recovered.value.projects.length, 1);
   assert.equal(recovered.value.projects[0].name, 'Legacy Saved Project');
+});
+
+test('purgeCachedFinanceRecords clears >500 locally-cached ledger entries and prevents resurrection on empty server response', async () => {
+  const driver = createMemoryStorageDriver();
+  setPersistentStorageDriverForTests(driver);
+
+  const owner = 'org:org_bulk_purge';
+  const cachedTransactions = Array.from({ length: 650 }, (_, idx) => ({
+    id: `tx_local_${idx + 1}`,
+    amount: 100,
+    voucherNumber: `V-${idx + 1}`,
+  }));
+  await savePersistentRecord(owner, 'api:/api/finance?projectId=ALL', {
+    transactions: cachedTransactions,
+  });
+
+  await purgeCachedFinanceRecords(owner, {
+    transactionIds: cachedTransactions.map((t) => t.id),
+    deleteAllTransactions: true,
+  });
+
+  const afterPurge = await loadPersistentRecord<{ transactions: unknown[] }>(
+    owner,
+    'api:/api/finance?projectId=ALL'
+  );
+  assert.ok(afterPurge);
+  assert.equal(afterPurge.value.transactions.length, 0);
+
+  const tombstones = await getExplicitDeletions(owner);
+  assert.equal(tombstones.size, 650);
+
+  const merged = mergeApiPayloads(
+    { transactions: cachedTransactions },
+    { transactions: [] },
+    tombstones
+  );
+  assert.equal(merged.merged.transactions.length, 0);
+  assert.equal(merged.preservedLocalData, false);
+  assert.equal(merged.needsServerSync, false);
 });
