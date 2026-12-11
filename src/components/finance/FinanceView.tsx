@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
+  AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
   CheckCircle2,
@@ -20,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, fileToBase64 } from '../../lib/api';
+import { getActiveDataOwnerId, recordExplicitDeletion } from '../../lib/persistentDataStore';
 import { saveGrantUcMetadataInFirestore } from '../../lib/firestoreService';
 import { useI18n } from '../../lib/i18n';
 import { UcPreviewModal } from './UcPreviewModal';
@@ -123,8 +125,20 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Explicit delete selection & confirmation modal state (Grant Master & Ledger)
+  const [selectedGrantIds, setSelectedGrantIds] = useState<string[]>([]);
+  const [selectedTxIds, setSelectedTxIds] = useState<string[]>([]);
+  const [deleteLinkedTx, setDeleteLinkedTx] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    kind: 'grant' | 'grants_bulk' | 'tx' | 'tx_bulk';
+    ids: string[];
+    title: string;
+    description: string;
+  } | null>(null);
 
   // Auto-Default Finance Entry Form state (supports Expenditure, Grant, and Income + UC Budget Head)
   const [expForm, setExpForm] = useState({
@@ -427,6 +441,170 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const visibleTransactions = transactions.filter(
     (item) => typeFilter === 'ALL' || item.type === typeFilter
   );
+
+  const visibleGrants = schema?.grants ?? [];
+  const allVisibleGrantsSelected =
+    visibleGrants.length > 0 && visibleGrants.every((g) => selectedGrantIds.includes(g.id));
+  const allVisibleTxSelected =
+    visibleTransactions.length > 0 &&
+    visibleTransactions.every((tx) => selectedTxIds.includes(tx.id));
+
+  function toggleGrantSelected(id: string) {
+    setSelectedGrantIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  }
+
+  function toggleAllVisibleGrants() {
+    if (allVisibleGrantsSelected) {
+      setSelectedGrantIds([]);
+    } else {
+      setSelectedGrantIds(visibleGrants.map((g) => g.id));
+    }
+  }
+
+  function toggleTxSelected(id: string) {
+    setSelectedTxIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  }
+
+  function toggleAllVisibleTransactions() {
+    if (allVisibleTxSelected) {
+      setSelectedTxIds([]);
+    } else {
+      setSelectedTxIds(visibleTransactions.map((tx) => tx.id));
+    }
+  }
+
+  function openSingleGrantDelete(grant: GrantConfig) {
+    setDeleteLinkedTx(false);
+    setDeleteConfirm({
+      kind: 'grant',
+      ids: [grant.id],
+      title: `Delete Grant "${grant.name}"?`,
+      description: `This permanently deletes "${grant.name}" (${grant.donorName}) from Grant Master.`,
+    });
+  }
+
+  function openBulkGrantsDelete(ids: string[], allMode = false) {
+    if (ids.length === 0) return;
+    setDeleteLinkedTx(false);
+    setDeleteConfirm({
+      kind: 'grants_bulk',
+      ids,
+      title: allMode ? `Delete All ${ids.length} Grant(s)?` : `Delete ${ids.length} Selected Grant(s)?`,
+      description: `This permanently removes ${ids.length} grant configuration(s) from Grant Master.`,
+    });
+  }
+
+  function openSingleTxDelete(tx: FinancialTransaction) {
+    const label = tx.voucherNumber || tx.budgetHead || tx.category || tx.id;
+    setDeleteLinkedTx(false);
+    setDeleteConfirm({
+      kind: 'tx',
+      ids: [tx.id],
+      title: `Delete Ledger Entry "${label}"?`,
+      description: `This permanently deletes the ₹${tx.amount.toLocaleString('en-IN')} ${tx.type.replaceAll('_', ' ').toLowerCase()} entry from your ledger and UC reports.`,
+    });
+  }
+
+  function openBulkTxDelete(ids: string[], allMode = false) {
+    if (ids.length === 0) return;
+    setDeleteLinkedTx(false);
+    setDeleteConfirm({
+      kind: 'tx_bulk',
+      ids,
+      title: allMode
+        ? `Delete All ${ids.length} Shown Ledger Entries?`
+        : `Delete ${ids.length} Selected Ledger Entries?`,
+      description: `This permanently deletes ${ids.length} uploaded/recorded finance entr${ids.length === 1 ? 'y' : 'ies'} from the ledger and UC reports.`,
+    });
+  }
+
+  async function executeConfirmedDelete() {
+    if (!deleteConfirm) return;
+    setDeleting(true);
+    setError(null);
+    setNotice(null);
+    const ownerId = getActiveDataOwnerId(user);
+    try {
+      if (deleteConfirm.kind === 'grant') {
+        const grantId = deleteConfirm.ids[0];
+        const res = await apiFetch<{ ok: boolean; id: string; deletedTxIds?: string[] }>(
+          `/api/grants/${grantId}?deleteLinkedTransactions=${deleteLinkedTx ? 'true' : 'false'}`,
+          { method: 'DELETE' }
+        );
+        await recordExplicitDeletion(ownerId, grantId).catch(() => {});
+        for (const txId of res.deletedTxIds ?? []) {
+          await recordExplicitDeletion(ownerId, txId).catch(() => {});
+        }
+        setSelectedGrantIds((prev) => prev.filter((id) => id !== grantId));
+        if (expForm.grantId === grantId) {
+          setExpForm((prev) => ({ ...prev, grantId: '' }));
+        }
+        setNotice(
+          res.deletedTxIds && res.deletedTxIds.length > 0
+            ? `Grant and ${res.deletedTxIds.length} linked ledger entry(s) permanently deleted.`
+            : 'Grant permanently deleted.'
+        );
+      } else if (deleteConfirm.kind === 'grants_bulk') {
+        const res = await apiFetch<{
+          ok: boolean;
+          deletedCount: number;
+          deletedGrantIds: string[];
+          deletedTxIds?: string[];
+        }>('/api/grants/bulk', {
+          method: 'DELETE',
+          body: JSON.stringify({
+            ids: deleteConfirm.ids,
+            deleteLinkedTransactions: deleteLinkedTx,
+          }),
+        });
+        for (const gid of res.deletedGrantIds ?? deleteConfirm.ids) {
+          await recordExplicitDeletion(ownerId, gid).catch(() => {});
+        }
+        for (const txId of res.deletedTxIds ?? []) {
+          await recordExplicitDeletion(ownerId, txId).catch(() => {});
+        }
+        setSelectedGrantIds([]);
+        if (deleteConfirm.ids.includes(expForm.grantId)) {
+          setExpForm((prev) => ({ ...prev, grantId: '' }));
+        }
+        setNotice(
+          res.deletedTxIds && res.deletedTxIds.length > 0
+            ? `Deleted ${res.deletedCount} grant(s) and ${res.deletedTxIds.length} linked ledger entry(s).`
+            : `Deleted ${res.deletedCount} grant(s) permanently.`
+        );
+      } else if (deleteConfirm.kind === 'tx') {
+        const txId = deleteConfirm.ids[0];
+        await apiFetch(`/api/finance/${txId}`, { method: 'DELETE' });
+        await recordExplicitDeletion(ownerId, txId).catch(() => {});
+        setSelectedTxIds((prev) => prev.filter((id) => id !== txId));
+        setNotice('Ledger entry permanently deleted.');
+      } else if (deleteConfirm.kind === 'tx_bulk') {
+        const res = await apiFetch<{
+          ok: boolean;
+          deletedCount: number;
+          deletedIds: string[];
+        }>('/api/finance/bulk', {
+          method: 'DELETE',
+          body: JSON.stringify({ ids: deleteConfirm.ids }),
+        });
+        for (const txId of res.deletedIds ?? deleteConfirm.ids) {
+          await recordExplicitDeletion(ownerId, txId).catch(() => {});
+        }
+        setSelectedTxIds([]);
+        setNotice(`Deleted ${res.deletedCount} ledger entr${res.deletedCount === 1 ? 'y' : 'ies'} permanently.`);
+      }
+      setDeleteConfirm(null);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete selected finance records.');
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   function handleExportExcel() {
     const rows = visibleTransactions.map((item) => ({
@@ -1265,10 +1443,56 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
             </div>
           </form>
 
+          {visibleGrants.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-100 bg-white px-4 py-3 shadow-xs">
+              <div className="text-xs font-medium text-slate-600">
+                {selectedGrantIds.length > 0
+                  ? `${selectedGrantIds.length} of ${visibleGrants.length} grant(s) selected`
+                  : `${visibleGrants.length} configured grant(s)`}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedGrantIds.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() => openBulkGrantsDelete(selectedGrantIds, false)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50 transition-colors"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete Selected ({selectedGrantIds.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={() =>
+                    openBulkGrantsDelete(
+                      visibleGrants.map((g) => g.id),
+                      true
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 transition-colors"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete All Grants
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="overflow-x-auto rounded-2xl border border-emerald-100 bg-white shadow-sm">
             <table className="w-full text-left text-sm">
               <thead className="border-b border-emerald-100 bg-emerald-50/70 text-xs text-emerald-900">
                 <tr>
+                  <th className="w-10 px-4 py-3">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all grants"
+                      checked={allVisibleGrantsSelected}
+                      onChange={toggleAllVisibleGrants}
+                      className="h-4 w-4 rounded border-emerald-300 text-emerald-700 focus:ring-emerald-600"
+                    />
+                  </th>
                   <th className="px-4 py-3 font-semibold">Grant &amp; Donor</th>
                   <th className="px-4 py-3 font-semibold">Budget Head · Fund</th>
                   <th className="px-4 py-3 font-semibold">Project / Area</th>
@@ -1276,39 +1500,69 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
                   <th className="px-4 py-3 font-semibold text-right">Utilized</th>
                   <th className="px-4 py-3 font-semibold text-right">Balance</th>
                   <th className="px-4 py-3 font-semibold text-right">Burn %</th>
+                  <th className="px-4 py-3 font-semibold text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {(schema?.grants ?? []).map((g) => (
-                  <tr key={g.id} className="hover:bg-emerald-50/30">
-                    <td className="px-4 py-3">
-                      <div className="font-semibold text-emerald-950">{g.name}</div>
-                      <div className="text-xs text-slate-500">
-                        {g.donorName} · {formatDateDDMMYYYY(g.periodStart)} → {formatDateDDMMYYYY(g.periodEnd)}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-xs">
-                      <div className="font-medium text-slate-800">{g.budgetHead}</div>
-                      <div className="text-emerald-700 font-semibold">{g.fundType}</div>
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-600">
-                      <div>{g.projectName}</div>
-                      <div>{g.villageName || g.districtName || 'Org-wide'}</div>
-                    </td>
-                    <td className="px-4 py-3 text-right tabular-nums font-medium">
-                      ₹{g.sanctionedAmount.toLocaleString('en-IN')}
-                    </td>
-                    <td className="px-4 py-3 text-right tabular-nums text-slate-700">
-                      ₹{g.utilizedAmount.toLocaleString('en-IN')}
-                    </td>
-                    <td className="px-4 py-3 text-right tabular-nums font-semibold text-emerald-800">
-                      ₹{g.balanceAmount.toLocaleString('en-IN')}
-                    </td>
-                    <td className="px-4 py-3 text-right tabular-nums font-bold text-emerald-950">
-                      {g.burnRatePct}%
+                {visibleGrants.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="px-4 py-8 text-center text-sm text-slate-500">
+                      No grants configured yet. Add one above or upload via 3-in-1 Excel Template.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  visibleGrants.map((g) => (
+                    <tr key={g.id} className="hover:bg-emerald-50/30">
+                      <td className="px-4 py-3">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select grant ${g.name}`}
+                          checked={selectedGrantIds.includes(g.id)}
+                          onChange={() => toggleGrantSelected(g.id)}
+                          className="h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
+                        />
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="font-semibold text-emerald-950">{g.name}</div>
+                        <div className="text-xs text-slate-500">
+                          {g.donorName} · {formatDateDDMMYYYY(g.periodStart)} → {formatDateDDMMYYYY(g.periodEnd)}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-xs">
+                        <div className="font-medium text-slate-800">{g.budgetHead}</div>
+                        <div className="text-emerald-700 font-semibold">{g.fundType}</div>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-600">
+                        <div>{g.projectName}</div>
+                        <div>{g.villageName || g.districtName || 'Org-wide'}</div>
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums font-medium">
+                        ₹{g.sanctionedAmount.toLocaleString('en-IN')}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums text-slate-700">
+                        ₹{g.utilizedAmount.toLocaleString('en-IN')}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums font-semibold text-emerald-800">
+                        ₹{g.balanceAmount.toLocaleString('en-IN')}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums font-bold text-emerald-950">
+                        {g.burnRatePct}%
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          type="button"
+                          disabled={deleting}
+                          aria-label={`Delete grant ${g.name}`}
+                          onClick={() => openSingleGrantDelete(g)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 transition-colors"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Delete
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -1316,137 +1570,208 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
       ) : (
         /* LEDGER & APPROVAL WORKFLOW (DRAFT -> SUBMITTED -> APPROVED -> PAID) */
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              aria-label="Filter finance by project"
-              value={projectFilter}
-              onChange={(e) => setProjectFilter(e.target.value)}
-              className="rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950"
-            >
-              <option value="ALL">All Projects</option>
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.code} — {p.name}
-                </option>
-              ))}
-            </select>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Filter finance by project"
+                value={projectFilter}
+                onChange={(e) => setProjectFilter(e.target.value)}
+                className="rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950"
+              >
+                <option value="ALL">All Projects</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.code} — {p.name}
+                  </option>
+                ))}
+              </select>
 
-            <select
-              aria-label="Filter finance by type"
-              value={typeFilter}
-              onChange={(e) => setTypeFilter(e.target.value as 'ALL' | TransactionType)}
-              className="rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950"
-            >
-              <option value="ALL">All Entry Types</option>
-              <option value="EXPENDITURE">Expenditures</option>
-              <option value="FUND_GRANT">Fund Grants</option>
-              <option value="INCOME">Income</option>
-            </select>
+              <select
+                aria-label="Filter finance by type"
+                value={typeFilter}
+                onChange={(e) => setTypeFilter(e.target.value as 'ALL' | TransactionType)}
+                className="rounded-xl border border-emerald-200 bg-white px-3 py-2 text-sm text-emerald-950"
+              >
+                <option value="ALL">All Entry Types</option>
+                <option value="EXPENDITURE">Expenditures</option>
+                <option value="FUND_GRANT">Fund Grants</option>
+                <option value="INCOME">Income</option>
+              </select>
+            </div>
+
+            {visibleTransactions.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedTxIds.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() => openBulkTxDelete(selectedTxIds, false)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50 transition-colors"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete Selected ({selectedTxIds.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={() =>
+                    openBulkTxDelete(
+                      visibleTransactions.map((tx) => tx.id),
+                      true
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 transition-colors"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete All Shown ({visibleTransactions.length})
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="overflow-x-auto rounded-2xl border border-emerald-100 bg-white shadow-sm">
             <table className="w-full text-left text-sm">
               <thead className="border-b border-emerald-100 bg-emerald-50/70 text-xs text-emerald-900">
                 <tr>
+                  <th className="w-10 px-4 py-3">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all visible ledger entries"
+                      checked={allVisibleTxSelected}
+                      onChange={toggleAllVisibleTransactions}
+                      className="h-4 w-4 rounded border-emerald-300 text-emerald-700 focus:ring-emerald-600"
+                    />
+                  </th>
                   <th className="px-4 py-3 font-semibold">Date &amp; Voucher</th>
                   <th className="px-4 py-3 font-semibold">Grant &amp; Budget Head</th>
                   <th className="px-4 py-3 font-semibold">Project / Village</th>
                   <th className="px-4 py-3 font-semibold">Mode &amp; Bill</th>
                   <th className="px-4 py-3 font-semibold">Workflow Stage</th>
                   <th className="px-4 py-3 font-semibold text-right">Amount (INR)</th>
+                  <th className="px-4 py-3 font-semibold text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {visibleTransactions.map((tx) => (
-                  <tr key={tx.id} className="hover:bg-emerald-50/30">
-                    <td className="px-4 py-3">
-                      <div className="tabular-nums text-xs font-medium text-slate-900">
-                        {formatDateDDMMYYYY(tx.transactionDate)}
-                      </div>
-                      <div className="font-mono text-[11px] text-slate-500">
-                        {tx.voucherNumber || '—'}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-xs">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span
-                          className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                            tx.type === 'INCOME'
-                              ? 'bg-sky-100 text-sky-800'
-                              : tx.type === 'FUND_GRANT'
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-amber-100 text-amber-900'
-                          }`}
-                        >
-                          {tx.type === 'FUND_GRANT'
-                            ? 'GRANT'
-                            : tx.type === 'INCOME'
-                            ? 'INCOME'
-                            : 'EXPENDITURE'}
-                        </span>
-                        <span className="font-semibold text-emerald-950">
-                          {tx.grantName || tx.vendorOrDonor || tx.type.replaceAll('_', ' ')}
-                        </span>
-                      </div>
-                      <div className="text-slate-500 mt-0.5">
-                        {tx.budgetHead || tx.category} · {tx.fundType || 'RESTRICTED'}
-                      </div>
-                      {tx.ucCategory && (
-                        <div className="text-[11px] font-medium text-emerald-700 mt-0.5">
-                          UC: {getUcCategoryLabel(tx.ucCategory)}
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-700">
-                      <div>{tx.projectName}</div>
-                      <div className="text-slate-500">{tx.villageName || 'Org-wide'}</div>
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-600">
-                      <div>{tx.paymentMode ? tx.paymentMode.replaceAll('_', '/') : '—'}</div>
-                      {tx.receiptUrl && (
-                        <a
-                          href={tx.receiptUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-emerald-700 hover:underline font-medium"
-                        >
-                          Receipt <ExternalLink className="h-3 w-3" />
-                        </a>
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="flex items-center gap-1.5">
-                        <select
-                          aria-label={`Workflow status for ${tx.voucherNumber || tx.category}`}
-                          value={
-                            ['DRAFT', 'SUBMITTED', 'APPROVED', 'PAID', 'REJECTED'].includes(
-                              tx.status
-                            )
-                              ? tx.status
-                              : 'APPROVED'
-                          }
-                          onChange={(e) =>
-                            void handleWorkflowUpdate(tx.id, e.target.value as TransactionStatus)
-                          }
-                          className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1 text-xs font-semibold text-emerald-950"
-                        >
-                          <option value="DRAFT">DRAFT</option>
-                          <option value="SUBMITTED">SUBMITTED</option>
-                          <option value="APPROVED">APPROVED</option>
-                          <option value="PAID">PAID</option>
-                          <option value="REJECTED">REJECTED</option>
-                        </select>
-                      </div>
-                    </td>
-                    <td
-                      className={`px-4 py-3 text-right tabular-nums font-semibold ${
-                        tx.type === 'EXPENDITURE' ? 'text-slate-900' : 'text-emerald-700'
-                      }`}
-                    >
-                      {tx.type === 'EXPENDITURE' ? '-' : '+'}₹{tx.amount.toLocaleString('en-IN')}
+                {visibleTransactions.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-8 text-center text-sm text-slate-500">
+                      No ledger entries found for the selected filter.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  visibleTransactions.map((tx) => (
+                    <tr key={tx.id} className="hover:bg-emerald-50/30">
+                      <td className="px-4 py-3">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select entry ${tx.voucherNumber || tx.budgetHead || tx.category}`}
+                          checked={selectedTxIds.includes(tx.id)}
+                          onChange={() => toggleTxSelected(tx.id)}
+                          className="h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
+                        />
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="tabular-nums text-xs font-medium text-slate-900">
+                          {formatDateDDMMYYYY(tx.transactionDate)}
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-500">
+                          {tx.voucherNumber || '—'}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-xs">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                              tx.type === 'INCOME'
+                                ? 'bg-sky-100 text-sky-800'
+                                : tx.type === 'FUND_GRANT'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-amber-100 text-amber-900'
+                            }`}
+                          >
+                            {tx.type === 'FUND_GRANT'
+                              ? 'GRANT'
+                              : tx.type === 'INCOME'
+                              ? 'INCOME'
+                              : 'EXPENDITURE'}
+                          </span>
+                          <span className="font-semibold text-emerald-950">
+                            {tx.grantName || tx.vendorOrDonor || tx.type.replaceAll('_', ' ')}
+                          </span>
+                        </div>
+                        <div className="text-slate-500 mt-0.5">
+                          {tx.budgetHead || tx.category} · {tx.fundType || 'RESTRICTED'}
+                        </div>
+                        {tx.ucCategory && (
+                          <div className="text-[11px] font-medium text-emerald-700 mt-0.5">
+                            UC: {getUcCategoryLabel(tx.ucCategory)}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-700">
+                        <div>{tx.projectName}</div>
+                        <div className="text-slate-500">{tx.villageName || 'Org-wide'}</div>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-600">
+                        <div>{tx.paymentMode ? tx.paymentMode.replaceAll('_', '/') : '—'}</div>
+                        {tx.receiptUrl && (
+                          <a
+                            href={tx.receiptUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-emerald-700 hover:underline font-medium"
+                          >
+                            Receipt <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            aria-label={`Workflow status for ${tx.voucherNumber || tx.category}`}
+                            value={
+                              ['DRAFT', 'SUBMITTED', 'APPROVED', 'PAID', 'REJECTED'].includes(
+                                tx.status
+                              )
+                                ? tx.status
+                                : 'APPROVED'
+                            }
+                            onChange={(e) =>
+                              void handleWorkflowUpdate(tx.id, e.target.value as TransactionStatus)
+                            }
+                            className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1 text-xs font-semibold text-emerald-950"
+                          >
+                            <option value="DRAFT">DRAFT</option>
+                            <option value="SUBMITTED">SUBMITTED</option>
+                            <option value="APPROVED">APPROVED</option>
+                            <option value="PAID">PAID</option>
+                            <option value="REJECTED">REJECTED</option>
+                          </select>
+                        </div>
+                      </td>
+                      <td
+                        className={`px-4 py-3 text-right tabular-nums font-semibold ${
+                          tx.type === 'EXPENDITURE' ? 'text-slate-900' : 'text-emerald-700'
+                        }`}
+                      >
+                        {tx.type === 'EXPENDITURE' ? '-' : '+'}₹{tx.amount.toLocaleString('en-IN')}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          type="button"
+                          disabled={deleting}
+                          aria-label={`Delete entry ${tx.voucherNumber || tx.budgetHead || tx.category}`}
+                          onClick={() => openSingleTxDelete(tx)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 transition-colors"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Delete
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -1479,6 +1804,74 @@ export const FinanceView: React.FC<{ user?: AuthUser }> = ({ user }) => {
           void loadAll();
         }}
       />
+
+      {deleteConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="finance-delete-dialog-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-emerald-950/60 p-4"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-red-200 bg-white p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="rounded-xl bg-red-50 p-2.5 text-red-600 shrink-0">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div className="space-y-1">
+                <h2
+                  id="finance-delete-dialog-title"
+                  className="text-base font-bold text-slate-900"
+                >
+                  {deleteConfirm.title}
+                </h2>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  {deleteConfirm.description} This action cannot be undone.
+                </p>
+              </div>
+            </div>
+
+            {(deleteConfirm.kind === 'grant' || deleteConfirm.kind === 'grants_bulk') && (
+              <label className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-950 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={deleteLinkedTx}
+                  onChange={(e) => setDeleteLinkedTx(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-amber-400 text-red-600 focus:ring-red-600"
+                />
+                <span>
+                  Also delete linked ledger entries attached to{' '}
+                  {deleteConfirm.kind === 'grant' ? 'this grant' : 'these grants'} (if unchecked,
+                  ledger entries stay safe as unmapped project entries).
+                </span>
+              </label>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteConfirm(null)}
+                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void executeConfirmedDelete()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60 transition-colors"
+              >
+                {deleting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                Confirm Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

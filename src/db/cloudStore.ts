@@ -198,6 +198,16 @@ export async function upsertFinanceEntryToPg(input: PgFinanceEntryInput): Promis
   }
 }
 
+export async function deleteFinanceEntryFromPg(externalId: string): Promise<void> {
+  if (!isCloudSqlEnabled()) return;
+  try {
+    await pgDb.delete(financeEntries).where(eq(financeEntries.externalId, externalId));
+  } catch (error) {
+    console.error('Cloud SQL finance entry delete failed:', error);
+    throw new Error('Database delete failed. Please try again later.', { cause: error });
+  }
+}
+
 export async function listFinanceEntriesFromPg(organizationId?: string) {
   if (!isCloudSqlEnabled()) return [];
   try {

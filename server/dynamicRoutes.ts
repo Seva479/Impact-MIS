@@ -21,6 +21,7 @@ import {
   type UcCategoryKey,
 } from '../src/utils/ucExcelGenerator.ts';
 import {
+  deleteFinanceEntryFromPg,
   deleteUcBudgetHeadFromPg,
   upsertFinanceEntryToPg,
   upsertUcBudgetHeadToPg,
@@ -1022,6 +1023,208 @@ export function registerDynamicModuleRoutes(
     res.json({ ok: true });
   });
 
+  apiRouter.delete('/grants/bulk', requireFinanceAccess, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId!;
+    const rawIds = req.body?.ids;
+    const deleteLinkedTransactions = Boolean(req.body?.deleteLinkedTransactions);
+
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one grant to delete.' });
+      return;
+    }
+    if (rawIds.length > 500) {
+      res.status(400).json({ error: 'Cannot delete more than 500 grants at once.' });
+      return;
+    }
+
+    const cleanIds = Array.from(
+      new Set(
+        rawIds
+          .map((v) => String(v ?? '').trim())
+          .filter((v) => v.length > 0 && v.length <= 128)
+      )
+    );
+    if (cleanIds.length === 0) {
+      res.status(400).json({ error: 'No valid grant IDs provided.' });
+      return;
+    }
+
+    const deletedGrantIds: string[] = [];
+    const deletedTxIds: string[] = [];
+    const receiptUrlsToRemove: string[] = [];
+
+    db.exec('BEGIN');
+    try {
+      for (const grantId of cleanIds) {
+        const existing = db
+          .prepare(`SELECT id, name FROM grants WHERE id = ? AND organization_id = ?`)
+          .get(grantId, orgId) as { id: string; name: string } | undefined;
+        if (!existing) continue;
+
+        if (deleteLinkedTransactions) {
+          const linked = db
+            .prepare(
+              `SELECT id, receipt_url FROM financial_transactions WHERE grant_id = ? AND organization_id = ?`
+            )
+            .all(grantId, orgId) as { id: string; receipt_url: string | null }[];
+          for (const tx of linked) {
+            deletedTxIds.push(tx.id);
+            if (tx.receipt_url) receiptUrlsToRemove.push(tx.receipt_url);
+          }
+          db.prepare(
+            `DELETE FROM financial_transactions WHERE grant_id = ? AND organization_id = ?`
+          ).run(grantId, orgId);
+        } else {
+          db.prepare(
+            `UPDATE financial_transactions SET grant_id = NULL WHERE grant_id = ? AND organization_id = ?`
+          ).run(grantId, orgId);
+        }
+
+        const info = db
+          .prepare(`DELETE FROM grants WHERE id = ? AND organization_id = ?`)
+          .run(grantId, orgId);
+        if (Number(info.changes ?? 0) > 0) {
+          deletedGrantIds.push(grantId);
+        }
+      }
+
+      if (deletedGrantIds.length > 0) {
+        db.prepare(
+          `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+           VALUES (?, ?, ?, 'GRANTS_BULK_DELETED', 'Grant', ?, ?, ?)`
+        ).run(
+          uid('aud'),
+          orgId,
+          user.id,
+          deletedGrantIds[0],
+          JSON.stringify({
+            deletedCount: deletedGrantIds.length,
+            deletedGrantIds: deletedGrantIds.slice(0, 50),
+            deleteLinkedTransactions,
+            deletedLinkedTxCount: deletedTxIds.length,
+          }),
+          new Date().toISOString()
+        );
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    for (const txId of deletedTxIds) {
+      void deleteFinanceEntryFromPg(txId).catch(() => {});
+    }
+    for (const url of receiptUrlsToRemove) {
+      const m = /^\/api\/uploads\/(bill_[0-9a-f-]+\.(?:png|jpg|webp|pdf))$/.exec(url);
+      if (m) {
+        const uploadsRoot = path.resolve(process.cwd(), 'data', 'uploads');
+        const resolved = path.resolve(uploadsRoot, m[1]);
+        if (resolved.startsWith(uploadsRoot + path.sep) && fs.existsSync(resolved)) {
+          try {
+            fs.unlinkSync(resolved);
+          } catch {
+            // ignore cleanup error
+          }
+        }
+      }
+    }
+
+    res.json({
+      ok: true,
+      deletedCount: deletedGrantIds.length,
+      deletedGrantIds,
+      deletedTxIds,
+    });
+  });
+
+  apiRouter.delete('/grants/:id', requireFinanceAccess, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId!;
+    const id = String(req.params.id ?? '').trim();
+    const deleteLinkedTransactions =
+      String(req.query.deleteLinkedTransactions ?? '') === 'true' ||
+      Boolean(req.body?.deleteLinkedTransactions);
+
+    const existing = db
+      .prepare(`SELECT id, name, donor_name FROM grants WHERE id = ? AND organization_id = ?`)
+      .get(id, orgId) as { id: string; name: string; donor_name: string } | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Grant not found' });
+      return;
+    }
+
+    const deletedTxIds: string[] = [];
+    const receiptUrlsToRemove: string[] = [];
+
+    db.exec('BEGIN');
+    try {
+      if (deleteLinkedTransactions) {
+        const linked = db
+          .prepare(
+            `SELECT id, receipt_url FROM financial_transactions WHERE grant_id = ? AND organization_id = ?`
+          )
+          .all(id, orgId) as { id: string; receipt_url: string | null }[];
+        for (const tx of linked) {
+          deletedTxIds.push(tx.id);
+          if (tx.receipt_url) receiptUrlsToRemove.push(tx.receipt_url);
+        }
+        db.prepare(
+          `DELETE FROM financial_transactions WHERE grant_id = ? AND organization_id = ?`
+        ).run(id, orgId);
+      } else {
+        db.prepare(
+          `UPDATE financial_transactions SET grant_id = NULL WHERE grant_id = ? AND organization_id = ?`
+        ).run(id, orgId);
+      }
+
+      db.prepare(`DELETE FROM grants WHERE id = ? AND organization_id = ?`).run(id, orgId);
+
+      db.prepare(
+        `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+         VALUES (?, ?, ?, 'GRANT_DELETED', 'Grant', ?, ?, ?)`
+      ).run(
+        uid('aud'),
+        orgId,
+        user.id,
+        id,
+        JSON.stringify({
+          name: existing.name,
+          donorName: existing.donor_name,
+          deleteLinkedTransactions,
+          deletedLinkedTxCount: deletedTxIds.length,
+        }),
+        new Date().toISOString()
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    for (const txId of deletedTxIds) {
+      void deleteFinanceEntryFromPg(txId).catch(() => {});
+    }
+    for (const url of receiptUrlsToRemove) {
+      const m = /^\/api\/uploads\/(bill_[0-9a-f-]+\.(?:png|jpg|webp|pdf))$/.exec(url);
+      if (m) {
+        const uploadsRoot = path.resolve(process.cwd(), 'data', 'uploads');
+        const resolved = path.resolve(uploadsRoot, m[1]);
+        if (resolved.startsWith(uploadsRoot + path.sep) && fs.existsSync(resolved)) {
+          try {
+            fs.unlinkSync(resolved);
+          } catch {
+            // ignore cleanup error
+          }
+        }
+      }
+    }
+
+    res.json({ ok: true, id, deletedTxIds });
+  });
+
   apiRouter.get('/default-forms/expenditure', requireFinanceAccess, (req: AuthedRequest, res) => {
     const orgId = req.authUser!.organizationId!;
     const { grants, summary } = loadEnrichedGrants(orgId);
@@ -1834,6 +2037,163 @@ export function registerDynamicModuleRoutes(
     ).run(uid('aud'), orgId, user.id, id, JSON.stringify({ status }), new Date().toISOString());
 
     res.json({ ok: true, status });
+  });
+
+  apiRouter.delete('/finance/bulk', requireFinanceAccess, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId!;
+    const rawIds = req.body?.ids;
+
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one ledger entry to delete.' });
+      return;
+    }
+    if (rawIds.length > 500) {
+      res.status(400).json({ error: 'Cannot delete more than 500 entries at once.' });
+      return;
+    }
+
+    const cleanIds = Array.from(
+      new Set(
+        rawIds
+          .map((v) => String(v ?? '').trim())
+          .filter((v) => v.length > 0 && v.length <= 128)
+      )
+    );
+    if (cleanIds.length === 0) {
+      res.status(400).json({ error: 'No valid entry IDs provided.' });
+      return;
+    }
+
+    const deletedIds: string[] = [];
+    const receiptUrlsToRemove: string[] = [];
+
+    db.exec('BEGIN');
+    try {
+      for (const txId of cleanIds) {
+        const existing = db
+          .prepare(
+            `SELECT id, receipt_url FROM financial_transactions WHERE id = ? AND organization_id = ?`
+          )
+          .get(txId, orgId) as { id: string; receipt_url: string | null } | undefined;
+        if (!existing) continue;
+
+        const info = db
+          .prepare(`DELETE FROM financial_transactions WHERE id = ? AND organization_id = ?`)
+          .run(txId, orgId);
+        if (Number(info.changes ?? 0) > 0) {
+          deletedIds.push(txId);
+          if (existing.receipt_url) receiptUrlsToRemove.push(existing.receipt_url);
+        }
+      }
+
+      if (deletedIds.length > 0) {
+        db.prepare(
+          `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+           VALUES (?, ?, ?, 'FINANCE_ENTRIES_BULK_DELETED', 'FinancialTransaction', ?, ?, ?)`
+        ).run(
+          uid('aud'),
+          orgId,
+          user.id,
+          deletedIds[0],
+          JSON.stringify({ deletedCount: deletedIds.length, deletedIds: deletedIds.slice(0, 50) }),
+          new Date().toISOString()
+        );
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    for (const txId of deletedIds) {
+      void deleteFinanceEntryFromPg(txId).catch(() => {});
+    }
+    for (const url of receiptUrlsToRemove) {
+      const m = /^\/api\/uploads\/(bill_[0-9a-f-]+\.(?:png|jpg|webp|pdf))$/.exec(url);
+      if (m) {
+        const uploadsRoot = path.resolve(process.cwd(), 'data', 'uploads');
+        const resolved = path.resolve(uploadsRoot, m[1]);
+        if (resolved.startsWith(uploadsRoot + path.sep) && fs.existsSync(resolved)) {
+          try {
+            fs.unlinkSync(resolved);
+          } catch {
+            // ignore cleanup error
+          }
+        }
+      }
+    }
+
+    res.json({ ok: true, deletedCount: deletedIds.length, deletedIds });
+  });
+
+  apiRouter.delete('/finance/:id', requireFinanceAccess, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId!;
+    const id = String(req.params.id ?? '').trim();
+
+    const existing = db
+      .prepare(
+        `SELECT id, voucher_number, budget_head, amount, receipt_url
+         FROM financial_transactions
+         WHERE id = ? AND organization_id = ?`
+      )
+      .get(id, orgId) as
+      | {
+          id: string;
+          voucher_number: string | null;
+          budget_head: string | null;
+          amount: number;
+          receipt_url: string | null;
+        }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Finance entry not found' });
+      return;
+    }
+
+    db.prepare(`DELETE FROM financial_transactions WHERE id = ? AND organization_id = ?`).run(
+      id,
+      orgId
+    );
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+       VALUES (?, ?, ?, 'FINANCE_ENTRY_DELETED', 'FinancialTransaction', ?, ?, ?)`
+    ).run(
+      uid('aud'),
+      orgId,
+      user.id,
+      id,
+      JSON.stringify({
+        voucherNumber: existing.voucher_number,
+        budgetHead: existing.budget_head,
+        amount: existing.amount,
+      }),
+      new Date().toISOString()
+    );
+
+    void deleteFinanceEntryFromPg(id).catch(() => {});
+
+    if (existing.receipt_url) {
+      const m = /^\/api\/uploads\/(bill_[0-9a-f-]+\.(?:png|jpg|webp|pdf))$/.exec(
+        existing.receipt_url
+      );
+      if (m) {
+        const uploadsRoot = path.resolve(process.cwd(), 'data', 'uploads');
+        const resolved = path.resolve(uploadsRoot, m[1]);
+        if (resolved.startsWith(uploadsRoot + path.sep) && fs.existsSync(resolved)) {
+          try {
+            fs.unlinkSync(resolved);
+          } catch {
+            // ignore cleanup error
+          }
+        }
+      }
+    }
+
+    res.json({ ok: true, id });
   });
 
   // =========================================================================
