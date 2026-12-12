@@ -21,6 +21,10 @@ import {
   type UcCategoryKey,
 } from '../src/utils/ucExcelGenerator.ts';
 import {
+  formatIsoToQueryDDMMYYYY,
+  validateGrantPeriodRange,
+} from '../src/utils/ucPeriodFilter.ts';
+import {
   deleteFinanceEntriesFromPg,
   deleteFinanceEntryFromPg,
   deleteUcBudgetHeadFromPg,
@@ -2157,6 +2161,135 @@ export function registerDynamicModuleRoutes(
   };
   apiRouter.delete('/finance/bulk', requireFinanceAccess, handleBulkDeleteFinance);
   apiRouter.post('/finance/bulk-delete', requireFinanceAccess, handleBulkDeleteFinance);
+
+  // Filtered Utilization Certificate (UC) ledger endpoint with Grant Period DD-MM-YYYY date range, search & pagination
+  apiRouter.get('/finance/uc', requireFinanceAccess, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const orgId = user.organizationId;
+    if (!orgId) {
+      res.status(400).json({ error: 'Organization context required' });
+      return;
+    }
+
+    const rawFrom = String(req.query.grant_period_from ?? '').trim();
+    const rawTo = String(req.query.grant_period_to ?? '').trim();
+    const validation = validateGrantPeriodRange(rawFrom, rawTo);
+    if (!validation.valid) {
+      res.status(400).json({ error: validation.error || 'Invalid Grant Period date range.' });
+      return;
+    }
+
+    const rawGrantId = String(req.query.grantId ?? '').trim();
+    const grantId = rawGrantId && rawGrantId !== 'ALL' && rawGrantId !== 'ALL_GRANTS' ? rawGrantId : '';
+    const search = String(req.query.search ?? '').trim().slice(0, 120);
+    const page = Math.max(1, Math.floor(Number(req.query.page ?? 1) || 1));
+    const limit = Math.min(200, Math.max(1, Math.floor(Number(req.query.limit ?? 10) || 10)));
+
+    let resolvedGrantProjectId: string | null = null;
+    if (grantId) {
+      const grantRow = db
+        .prepare(`SELECT id, project_id FROM grants WHERE id = ? AND organization_id = ?`)
+        .get(grantId, orgId) as { id: string; project_id: string } | undefined;
+      if (!grantRow) {
+        res.status(404).json({ error: 'Selected grant not found.' });
+        return;
+      }
+      resolvedGrantProjectId = grantRow.project_id;
+    }
+
+    const whereParts: string[] = ['f.organization_id = ?'];
+    const params: (string | number)[] = [orgId];
+
+    if (grantId && resolvedGrantProjectId) {
+      whereParts.push('(f.grant_id = ? OR (f.grant_id IS NULL AND f.project_id = ?))');
+      params.push(grantId, resolvedGrantProjectId);
+    }
+    if (validation.fromIso) {
+      whereParts.push('substr(f.transaction_date, 1, 10) >= ?');
+      params.push(validation.fromIso);
+    }
+    if (validation.toIso) {
+      whereParts.push('substr(f.transaction_date, 1, 10) <= ?');
+      params.push(validation.toIso);
+    }
+    if (search) {
+      const pattern = `%${search.toLowerCase()}%`;
+      whereParts.push(
+        `(LOWER(COALESCE(f.budget_head, '')) LIKE ? OR LOWER(COALESCE(f.category, '')) LIKE ? OR LOWER(COALESCE(f.voucher_number, '')) LIKE ? OR LOWER(COALESCE(f.vendor_or_donor, '')) LIKE ? OR LOWER(COALESCE(f.description, '')) LIKE ?)`
+      );
+      params.push(pattern, pattern, pattern, pattern, pattern);
+    }
+
+    const whereSql = whereParts.join(' AND ');
+    const rows = db
+      .prepare(
+        `SELECT f.*, p.name AS project_name, a.name AS activity_name,
+                u.full_name AS recorded_by_name, g.name AS grant_name, v.name AS village_name
+         FROM financial_transactions f
+         LEFT JOIN projects p ON p.id = f.project_id
+         LEFT JOIN activities a ON a.id = f.activity_id
+         LEFT JOIN users u ON u.id = f.recorded_by_id
+         LEFT JOIN grants g ON g.id = f.grant_id
+         LEFT JOIN villages v ON v.id = f.village_id
+         WHERE ${whereSql}
+         ORDER BY f.transaction_date DESC, f.id DESC
+         LIMIT 5000`
+      )
+      .all(...params) as Record<string, unknown>[];
+
+    const transactions = rows.map((r) => ({
+      id: String(r.id),
+      organizationId: String(r.organization_id),
+      projectId: String(r.project_id ?? ''),
+      projectName: String(r.project_name ?? ''),
+      activityId: r.activity_id ? String(r.activity_id) : null,
+      activityName: r.activity_name ? String(r.activity_name) : null,
+      grantId: r.grant_id ? String(r.grant_id) : null,
+      grantName: r.grant_name ? String(r.grant_name) : null,
+      budgetHead: r.budget_head ? String(r.budget_head) : String(r.category ?? ''),
+      ucCategory: r.uc_category ? (String(r.uc_category) as UcCategoryKey) : null,
+      fundType: r.fund_type ? String(r.fund_type) : 'RESTRICTED',
+      villageId: r.village_id ? String(r.village_id) : null,
+      villageName: r.village_name ? String(r.village_name) : null,
+      paymentMode: r.payment_mode ? String(r.payment_mode) : null,
+      receiptUrl: r.receipt_url ? String(r.receipt_url) : null,
+      type: String(r.type ?? 'EXPENDITURE'),
+      category: String(r.category ?? r.budget_head ?? ''),
+      amount: Number(r.amount ?? 0),
+      currency: String(r.currency ?? 'INR'),
+      transactionDate: String(r.transaction_date ?? ''),
+      voucherNumber: r.voucher_number ? String(r.voucher_number) : null,
+      vendorOrDonor: r.vendor_or_donor ? String(r.vendor_or_donor) : null,
+      description: r.description ? String(r.description) : null,
+      recordedById: String(r.recorded_by_id ?? ''),
+      recordedByName: String(r.recorded_by_name ?? ''),
+      status: String(r.status ?? 'PAID'),
+    }));
+
+    const totalCount = transactions.length;
+    const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+    const safePage = Math.min(page, totalPages);
+    const startIdx = (safePage - 1) * limit;
+    const pagedTransactions = transactions.slice(startIdx, startIdx + limit);
+
+    res.json({
+      ok: true,
+      transactions,
+      pagedTransactions,
+      totalCount,
+      page: safePage,
+      limit,
+      totalPages,
+      appliedFilter: {
+        grantPeriodFrom: formatIsoToQueryDDMMYYYY(validation.fromIso),
+        grantPeriodTo: formatIsoToQueryDDMMYYYY(validation.toIso),
+        grantPeriodFromIso: validation.fromIso,
+        grantPeriodToIso: validation.toIso,
+        grantId: grantId || null,
+        search,
+      },
+    });
+  });
 
   apiRouter.delete('/finance/:id', requireFinanceAccess, (req: AuthedRequest, res) => {
     const user = req.authUser!;

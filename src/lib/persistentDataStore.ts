@@ -768,6 +768,225 @@ export async function purgeCachedFinanceRecords(
   }
 }
 
+/**
+ * Explicitly purges deleted Projects, Activities, Indicator Targets, and Operational Villages
+ * from IndexedDB tombstones, cached `/api/projects`, `/api/activities`, `/api/targets`,
+ * `/api/geography` payloads, and `full_workspace_snapshot_v1`.
+ * Only called on explicit user delete actions so records never resurrect on reload while
+ * non-deleted records remain permanently protected.
+ */
+export async function purgeCachedProjectRecords(
+  ownerId: string,
+  options: {
+    projectIds?: string[];
+    activityIds?: string[];
+    targetIds?: string[];
+    villageIds?: string[];
+  }
+): Promise<void> {
+  const projectIdSet = new Set(
+    (options.projectIds ?? []).map((id) => String(id || '').trim()).filter(Boolean)
+  );
+  const activityIdSet = new Set(
+    (options.activityIds ?? []).map((id) => String(id || '').trim()).filter(Boolean)
+  );
+  const targetIdSet = new Set(
+    (options.targetIds ?? []).map((id) => String(id || '').trim()).filter(Boolean)
+  );
+  const villageIdSet = new Set(
+    (options.villageIds ?? []).map((id) => String(id || '').trim()).filter(Boolean)
+  );
+
+  const allTombstones = [...projectIdSet, ...activityIdSet, ...targetIdSet, ...villageIdSet];
+  if (allTombstones.length > 0) {
+    await recordExplicitDeletions(ownerId, allTombstones);
+  }
+
+  const allRecords = await listPersistentRecordsForOwner(ownerId);
+  for (const env of allRecords) {
+    if (
+      env.key.startsWith('api:/api/projects') &&
+      projectIdSet.size > 0 &&
+      env.value &&
+      typeof env.value === 'object' &&
+      Array.isArray((env.value as Record<string, unknown>).projects)
+    ) {
+      const payload = env.value as { projects: Record<string, unknown>[] };
+      const nextProjects = payload.projects.filter((item) => {
+        const id = extractRecordId(item);
+        return !id || !projectIdSet.has(id);
+      });
+      if (nextProjects.length !== payload.projects.length) {
+        await savePersistentRecord(ownerId, env.key, { ...payload, projects: nextProjects });
+      }
+    } else if (
+      env.key.startsWith('api:/api/activities') &&
+      (activityIdSet.size > 0 || projectIdSet.size > 0) &&
+      env.value &&
+      typeof env.value === 'object' &&
+      Array.isArray((env.value as Record<string, unknown>).activities)
+    ) {
+      const payload = env.value as { activities: Record<string, unknown>[] };
+      const nextActivities = payload.activities.filter((item) => {
+        const id = extractRecordId(item);
+        const pId = String(item.projectId ?? item.project_id ?? '').trim();
+        if (id && activityIdSet.has(id)) return false;
+        if (pId && projectIdSet.has(pId)) return false;
+        return true;
+      });
+      if (nextActivities.length !== payload.activities.length) {
+        await savePersistentRecord(ownerId, env.key, { ...payload, activities: nextActivities });
+      }
+    } else if (
+      env.key.startsWith('api:/api/targets') &&
+      (targetIdSet.size > 0 || projectIdSet.size > 0) &&
+      env.value &&
+      typeof env.value === 'object' &&
+      Array.isArray((env.value as Record<string, unknown>).targets)
+    ) {
+      const payload = env.value as { targets: Record<string, unknown>[] };
+      const nextTargets = payload.targets.filter((item) => {
+        const id = extractRecordId(item);
+        const pId = String(item.projectId ?? item.project_id ?? '').trim();
+        if (id && targetIdSet.has(id)) return false;
+        if (pId && projectIdSet.has(pId)) return false;
+        return true;
+      });
+      if (nextTargets.length !== payload.targets.length) {
+        await savePersistentRecord(ownerId, env.key, { ...payload, targets: nextTargets });
+      }
+    } else if (
+      env.key.startsWith('api:/api/geography') &&
+      villageIdSet.size > 0 &&
+      env.value &&
+      typeof env.value === 'object' &&
+      Array.isArray((env.value as Record<string, unknown>).villages)
+    ) {
+      const payload = env.value as { villages: Record<string, unknown>[] };
+      const nextVillages = payload.villages.filter((item) => {
+        const id = extractRecordId(item);
+        return !id || !villageIdSet.has(id);
+      });
+      if (nextVillages.length !== payload.villages.length) {
+        await savePersistentRecord(ownerId, env.key, { ...payload, villages: nextVillages });
+      }
+    } else if (
+      env.key === FULL_SNAPSHOT_KEY &&
+      env.value &&
+      typeof env.value === 'object' &&
+      Array.isArray((env.value as StoredWorkspaceSnapshot).chunks)
+    ) {
+      const snap = env.value as StoredWorkspaceSnapshot;
+      let changed = false;
+      const nextTableCounts: Record<string, number> = {};
+      const nextChunks: unknown[] = [];
+
+      for (const rawChunk of snap.chunks) {
+        if (!rawChunk || typeof rawChunk !== 'object') {
+          nextChunks.push(rawChunk);
+          continue;
+        }
+        const chunk = rawChunk as {
+          tableName?: string;
+          rowCount?: number;
+          rows?: Record<string, unknown>[];
+        };
+        const tbl = String(chunk.tableName ?? '');
+        const rows = Array.isArray(chunk.rows) ? chunk.rows : [];
+        let filteredRows = rows;
+
+        if (tbl === 'projects' && projectIdSet.size > 0) {
+          filteredRows = rows.filter((r) => {
+            const id = extractRecordId(r);
+            return !id || !projectIdSet.has(id);
+          });
+        } else if (tbl === 'activities' && (activityIdSet.size > 0 || projectIdSet.size > 0)) {
+          filteredRows = rows.filter((r) => {
+            const id = extractRecordId(r);
+            const pId = String(r.project_id ?? r.projectId ?? '').trim();
+            if (id && activityIdSet.has(id)) return false;
+            if (pId && projectIdSet.has(pId)) return false;
+            return true;
+          });
+        } else if (tbl === 'targets' && (targetIdSet.size > 0 || projectIdSet.size > 0)) {
+          filteredRows = rows.filter((r) => {
+            const id = extractRecordId(r);
+            const pId = String(r.project_id ?? r.projectId ?? '').trim();
+            if (id && targetIdSet.has(id)) return false;
+            if (pId && projectIdSet.has(pId)) return false;
+            return true;
+          });
+        } else if (tbl === 'villages' && villageIdSet.size > 0) {
+          filteredRows = rows.filter((r) => {
+            const id = extractRecordId(r);
+            return !id || !villageIdSet.has(id);
+          });
+        } else if (
+          projectIdSet.size > 0 &&
+          (tbl === 'grants' ||
+            tbl === 'financial_transactions' ||
+            tbl === 'daily_activity_entries' ||
+            tbl === 'form_submissions' ||
+            tbl === 'form_templates')
+        ) {
+          filteredRows = rows.filter((r) => {
+            const pId = String(r.project_id ?? r.projectId ?? '').trim();
+            return !pId || !projectIdSet.has(pId);
+          });
+        }
+
+        if (filteredRows.length !== rows.length) {
+          changed = true;
+        }
+        if (filteredRows.length > 0) {
+          nextChunks.push({ ...chunk, rows: filteredRows, rowCount: filteredRows.length });
+          nextTableCounts[tbl] = (nextTableCounts[tbl] ?? 0) + filteredRows.length;
+        }
+      }
+
+      if (changed) {
+        const totalRows = Object.values(nextTableCounts).reduce((sum, n) => sum + n, 0);
+        const operationalRows = countOperationalSnapshotRows(nextTableCounts);
+        await savePersistentRecord(ownerId, FULL_SNAPSHOT_KEY, {
+          ...snap,
+          chunks: nextChunks,
+          tableCounts: nextTableCounts,
+          totalRows,
+          operationalRows,
+        });
+      }
+    }
+  }
+}
+
+const PROTECTED_MASTER_TABLES = [
+  'projects',
+  'activities',
+  'targets',
+  'districts',
+  'talukas',
+  'villages',
+] as const;
+
+/**
+ * Returns true if the local snapshot contains non-empty master tables (projects, targets,
+ * villages, etc.) that completely disappeared on the server without an explicit delete.
+ */
+export function hasMissingCoreTablesOnServer(
+  localCounts: Record<string, number> | undefined,
+  serverCounts: Record<string, number> | undefined
+): boolean {
+  if (!localCounts) return false;
+  for (const tbl of PROTECTED_MASTER_TABLES) {
+    const localN = Number(localCounts[tbl] ?? 0);
+    const serverN = Number(serverCounts?.[tbl] ?? 0);
+    if (localN > 0 && serverN === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function getExplicitDeletions(ownerId: string): Promise<Set<string>> {
   const existing = await loadPersistentRecord<string[]>(ownerId, EXPLICIT_DELETIONS_KEY);
   return new Set(existing?.value ?? []);
@@ -776,7 +995,7 @@ export async function getExplicitDeletions(ownerId: string): Promise<Set<string>
 /**
  * Saves a full restorable organization snapshot into IndexedDB.
  * SAFETY GUARD: Refuses to overwrite a richer local snapshot with an empty server snapshot
- * unless `allowShrink: true` (explicit user delete).
+ * or one that lost an entire master-data table unless `allowShrink: true` (explicit user delete).
  */
 export async function saveFullWorkspaceSnapshot(
   ownerId: string,
@@ -798,10 +1017,10 @@ export async function saveFullWorkspaceSnapshot(
   if (
     existing &&
     !options.allowShrink &&
-    existing.operationalRows > 0 &&
-    incoming.operationalRows === 0
+    ((existing.operationalRows > 0 && incoming.operationalRows === 0) ||
+      hasMissingCoreTablesOnServer(existing.tableCounts, incoming.tableCounts))
   ) {
-    // NEVER overwrite real local data with an empty server snapshot!
+    // NEVER overwrite real local data with an empty or partially-wiped server snapshot!
     return { saved: false, snapshot: existing };
   }
 

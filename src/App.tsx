@@ -29,6 +29,7 @@ import {
   clearLastProfileMetaOnly,
   countOperationalSnapshotRows,
   getActiveDataOwnerId,
+  hasMissingCoreTablesOnServer,
   listPersistentRecordsForOwner,
   loadFullWorkspaceSnapshot,
   loadLastProfileMeta,
@@ -201,8 +202,12 @@ export default function App() {
         if (serverRes?.ok && serverRes.backup) {
           const serverOpRows = countOperationalSnapshotRows(serverRes.backup.tableCounts);
 
-          if (localSnap && localSnap.operationalRows > 0 && serverOpRows === 0) {
-            // Server came back empty while browser IndexedDB has real saved data — push back!
+          const missingMasterTables =
+            localSnap &&
+            hasMissingCoreTablesOnServer(localSnap.tableCounts, serverRes.backup.tableCounts);
+
+          if (localSnap && localSnap.operationalRows > 0 && (serverOpRows === 0 || missingMasterTables)) {
+            // Server came back empty or lost core master tables while browser IndexedDB has real saved data — push back!
             showTransientDataBanner(
               'syncing',
               'Local data found, syncing your saved records back to the workspace...'
@@ -1127,7 +1132,7 @@ export default function App() {
             />
           )}
           {effectiveRoute === 'projects' && (
-            <ProjectsView key={cloudSyncRevision} user={user} />
+            <ProjectsView user={user} cloudSyncRevision={cloudSyncRevision} />
           )}
           {effectiveRoute === 'forms' && (
             <FormsView

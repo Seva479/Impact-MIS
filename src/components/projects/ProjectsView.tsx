@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  CheckCircle2,
   Download,
   FileSpreadsheet,
   FolderPlus,
@@ -15,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
+import { getActiveDataOwnerId, purgeCachedProjectRecords } from '../../lib/persistentDataStore';
 import { downloadMasterTemplate, type MasterSheetKind } from '../../utils/projectsBulkExcel';
 import { formatDateDDMMYYYY } from '../../utils/dateFormat';
 import { DateInputDDMMYYYY } from '../common/DateInputDDMMYYYY';
@@ -31,8 +33,89 @@ import {
   type Village,
 } from '../../types/mis';
 
-export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
+type DeleteEntityType = 'project' | 'activity' | 'target' | 'village';
+
+interface ConfirmDeleteState {
+  type: DeleteEntityType;
+  ids: string[];
+  label: string;
+}
+
+const DEFAULT_PROJ_FORM = {
+  code: '',
+  name: '',
+  sector: 'WASH',
+  donorName: '',
+  totalBudget: '',
+  startDate: '2026-01-01',
+  endDate: '2026-12-31',
+};
+
+const DEFAULT_ACT_FORM = {
+  projectId: '',
+  code: '',
+  name: '',
+  unit: 'Households',
+  category: 'OUTPUT' as IndicatorLevel,
+};
+
+const DEFAULT_TGT_FORM = {
+  projectId: '',
+  activityId: '',
+  villageId: '',
+  geoLevel: 'VILLAGE' as 'VILLAGE' | 'TALUKA' | 'DISTRICT' | 'STATE',
+  level: 'OUTPUT' as IndicatorLevel,
+  title: '',
+  unit: 'Beneficiaries',
+  targetQuantity: '',
+  targetBeneficiaries: '',
+  periodStart: '2026-01-01',
+  periodEnd: '2026-12-31',
+};
+
+const DEFAULT_GEO_FORM = {
+  name: '',
+  state: 'Maharashtra',
+  districtId: '',
+  talukaId: '',
+  latitude: '18.42',
+  longitude: '73.68',
+  population: '',
+  totalHouseholds: '',
+};
+
+interface ProjectsDraftState {
+  tab?: 'projects' | 'targets' | 'geography';
+  geoLevel?: 'DISTRICT' | 'TALUKA' | 'VILLAGE';
+  projForm?: typeof DEFAULT_PROJ_FORM;
+  actForm?: typeof DEFAULT_ACT_FORM;
+  tgtForm?: typeof DEFAULT_TGT_FORM;
+  geoForm?: typeof DEFAULT_GEO_FORM;
+}
+
+function readProjectsDraft(draftKey: string): ProjectsDraftState | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.localStorage.getItem(draftKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ProjectsDraftState;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export const ProjectsView: React.FC<{ user: AuthUser; cloudSyncRevision?: number }> = ({
+  user,
+  cloudSyncRevision = 0,
+}) => {
   const canEdit = LEADERSHIP_ROLES.includes(user.role);
+  const draftKey = useMemo(
+    () => `impactmis_projects_draft_v1_${user.organizationId || user.id}`,
+    [user.organizationId, user.id]
+  );
+  const initialDraft = useMemo(() => readProjectsDraft(draftKey), [draftKey]);
+
   const [projects, setProjects] = useState<Project[]>([]);
   const [activities, setActivities] = useState<Activity[]>([]);
   const [targets, setTargets] = useState<TargetItem[]>([]);
@@ -43,18 +126,25 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [tab, setTab] = useState<'projects' | 'targets' | 'geography'>('projects');
+  const [tab, setTab] = useState<'projects' | 'targets' | 'geography'>(
+    initialDraft?.tab && ['projects', 'targets', 'geography'].includes(initialDraft.tab)
+      ? initialDraft.tab
+      : 'projects'
+  );
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [updatingActivity, setUpdatingActivity] = useState(false);
   const [updatingTarget, setUpdatingTarget] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [bulkModalKind, setBulkModalKind] = useState<MasterSheetKind | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState<{
-    type: 'project' | 'activity' | 'target';
-    id: string;
-    label: string;
-  } | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<ConfirmDeleteState | null>(null);
+
+  // Bulk selection state per table (never auto-deletes — strictly user-triggered)
+  const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>([]);
+  const [selectedActivityIds, setSelectedActivityIds] = useState<string[]>([]);
+  const [selectedTargetIds, setSelectedTargetIds] = useState<string[]>([]);
+  const [selectedVillageIds, setSelectedVillageIds] = useState<string[]>([]);
+
   const [editingActivity, setEditingActivity] = useState<{
     id: string;
     projectId: string;
@@ -77,52 +167,56 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
     periodEnd: string;
   } | null>(null);
 
-  const [projForm, setProjForm] = useState({
-    code: '',
-    name: '',
-    sector: 'WASH',
-    donorName: '',
-    totalBudget: '',
-    startDate: '2026-01-01',
-    endDate: '2026-12-31',
-  });
+  const [projForm, setProjForm] = useState(() => ({
+    ...DEFAULT_PROJ_FORM,
+    ...(initialDraft?.projForm ?? {}),
+  }));
+  const [actForm, setActForm] = useState(() => ({
+    ...DEFAULT_ACT_FORM,
+    ...(initialDraft?.actForm ?? {}),
+  }));
+  const [tgtForm, setTgtForm] = useState(() => ({
+    ...DEFAULT_TGT_FORM,
+    ...(initialDraft?.tgtForm ?? {}),
+  }));
+  const [geoLevel, setGeoLevel] = useState<'DISTRICT' | 'TALUKA' | 'VILLAGE'>(
+    initialDraft?.geoLevel && ['DISTRICT', 'TALUKA', 'VILLAGE'].includes(initialDraft.geoLevel)
+      ? initialDraft.geoLevel
+      : 'VILLAGE'
+  );
+  const [geoForm, setGeoForm] = useState(() => ({
+    ...DEFAULT_GEO_FORM,
+    ...(initialDraft?.geoForm ?? {}),
+  }));
 
-  const [actForm, setActForm] = useState({
-    projectId: '',
-    code: '',
-    name: '',
-    unit: 'Households',
-    category: 'OUTPUT' as IndicatorLevel,
-  });
+  const isFirstRevisionMountRef = useRef(true);
 
-  const [tgtForm, setTgtForm] = useState({
-    projectId: '',
-    activityId: '',
-    villageId: '',
-    geoLevel: 'VILLAGE' as 'VILLAGE' | 'TALUKA' | 'DISTRICT' | 'STATE',
-    level: 'OUTPUT' as IndicatorLevel,
-    title: '',
-    unit: 'Beneficiaries',
-    targetQuantity: '',
-    targetBeneficiaries: '',
-    periodStart: '2026-01-01',
-    periodEnd: '2026-12-31',
-  });
+  // Debounced local draft auto-save so tab switches, reloads, or background sync never lose in-progress inputs
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        window.localStorage.setItem(
+          draftKey,
+          JSON.stringify({
+            tab,
+            geoLevel,
+            projForm,
+            actForm,
+            tgtForm,
+            geoForm,
+          } satisfies ProjectsDraftState)
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [draftKey, tab, geoLevel, projForm, actForm, tgtForm, geoForm]);
 
-  const [geoLevel, setGeoLevel] = useState<'DISTRICT' | 'TALUKA' | 'VILLAGE'>('VILLAGE');
-  const [geoForm, setGeoForm] = useState({
-    name: '',
-    state: 'Maharashtra',
-    districtId: '',
-    talukaId: '',
-    latitude: '18.42',
-    longitude: '73.68',
-    population: '',
-    totalHouseholds: '',
-  });
-
-  async function loadAll() {
-    setLoading(true);
+  async function loadAll(options: { silent?: boolean } = {}) {
+    if (!options.silent) {
+      setLoading(true);
+    }
     setError(null);
     try {
       const [pRes, aRes, tRes, gRes] = await Promise.all([
@@ -136,46 +230,92 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
           unrestricted: boolean;
         }>('/api/geography'),
       ]);
-      setProjects(pRes.projects);
-      setActivities(aRes.activities);
-      setTargets(tRes.targets);
-      setDistricts(gRes.districts);
-      setTalukas(gRes.talukas);
-      setVillages(gRes.villages);
-      setUnrestricted(pRes.unrestricted && gRes.unrestricted);
+      const nextProjects = Array.isArray(pRes.projects) ? pRes.projects : [];
+      const nextActivities = Array.isArray(aRes.activities) ? aRes.activities : [];
+      const nextTargets = Array.isArray(tRes.targets) ? tRes.targets : [];
+      const nextDistricts = Array.isArray(gRes.districts) ? gRes.districts : [];
+      const nextTalukas = Array.isArray(gRes.talukas) ? gRes.talukas : [];
+      const nextVillages = Array.isArray(gRes.villages) ? gRes.villages : [];
+
+      setProjects(nextProjects);
+      setActivities(nextActivities);
+      setTargets(nextTargets);
+      setDistricts(nextDistricts);
+      setTalukas(nextTalukas);
+      setVillages(nextVillages);
+      setUnrestricted(Boolean(pRes.unrestricted) && Boolean(gRes.unrestricted));
+
+      // Prune selection IDs that no longer exist after refresh
+      const validP = new Set(nextProjects.map((x) => x.id));
+      const validA = new Set(nextActivities.map((x) => x.id));
+      const validT = new Set(nextTargets.map((x) => x.id));
+      const validV = new Set(nextVillages.map((x) => x.id));
+      setSelectedProjectIds((prev) => prev.filter((id) => validP.has(id)));
+      setSelectedActivityIds((prev) => prev.filter((id) => validA.has(id)));
+      setSelectedTargetIds((prev) => prev.filter((id) => validT.has(id)));
+      setSelectedVillageIds((prev) => prev.filter((id) => validV.has(id)));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load projects & areas');
     } finally {
-      setLoading(false);
+      if (!options.silent) {
+        setLoading(false);
+      }
     }
   }
 
   useEffect(() => {
-    loadAll();
+    void loadAll();
   }, []);
+
+  // Silently refresh lists when background cloud sync completes — without unmounting or losing drafts!
+  useEffect(() => {
+    if (isFirstRevisionMountRef.current) {
+      isFirstRevisionMountRef.current = false;
+      return;
+    }
+    void loadAll({ silent: true });
+  }, [cloudSyncRevision]);
+
+  function toggleSelection(
+    id: string,
+    setter: React.Dispatch<React.SetStateAction<string[]>>
+  ) {
+    setter((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }
+
+  function toggleSelectAll(
+    allIds: string[],
+    selectedIds: string[],
+    setter: React.Dispatch<React.SetStateAction<string[]>>
+  ) {
+    if (allIds.length > 0 && selectedIds.length === allIds.length) {
+      setter([]);
+    } else {
+      setter(allIds);
+    }
+  }
 
   async function handleCreateProject(e: React.FormEvent) {
     e.preventDefault();
     setSaving(true);
     setError(null);
+    setSuccessMsg(null);
     try {
+      const createdCode = projForm.code.trim().toUpperCase();
+      const createdName = projForm.name.trim();
       await apiFetch('/api/projects', {
         method: 'POST',
         body: JSON.stringify({
           ...projForm,
+          code: createdCode,
+          name: createdName,
           totalBudget: Number(projForm.totalBudget || 0),
         }),
       });
-      setProjForm({
-        code: '',
-        name: '',
-        sector: 'WASH',
-        donorName: '',
-        totalBudget: '',
-        startDate: '2026-01-01',
-        endDate: '2026-12-31',
-      });
-      await loadAll();
+      setProjForm({ ...DEFAULT_PROJ_FORM });
+      window.dispatchEvent(new Event('impactmis:flush-cloud-backup'));
+      setSuccessMsg(`Project "${createdCode} — ${createdName}" saved permanently.`);
+      await loadAll({ silent: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create project');
     } finally {
@@ -187,19 +327,17 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
     e.preventDefault();
     setSaving(true);
     setError(null);
+    setSuccessMsg(null);
     try {
+      const createdName = actForm.name.trim();
       await apiFetch('/api/activities', {
         method: 'POST',
-        body: JSON.stringify(actForm),
+        body: JSON.stringify({ ...actForm, name: createdName }),
       });
-      setActForm({
-        projectId: '',
-        code: '',
-        name: '',
-        unit: 'Households',
-        category: 'OUTPUT',
-      });
-      await loadAll();
+      setActForm({ ...DEFAULT_ACT_FORM });
+      window.dispatchEvent(new Event('impactmis:flush-cloud-backup'));
+      setSuccessMsg(`Activity "${createdName}" saved permanently.`);
+      await loadAll({ silent: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create activity');
     } finally {
@@ -228,21 +366,10 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
         }),
       });
       const createdTitle = tgtForm.title.trim();
-      setTgtForm({
-        projectId: '',
-        activityId: '',
-        villageId: '',
-        geoLevel: 'VILLAGE',
-        level: 'OUTPUT',
-        title: '',
-        unit: 'Beneficiaries',
-        targetQuantity: '',
-        targetBeneficiaries: '',
-        periodStart: '2026-01-01',
-        periodEnd: '2026-12-31',
-      });
+      setTgtForm({ ...DEFAULT_TGT_FORM });
+      window.dispatchEvent(new Event('impactmis:flush-cloud-backup'));
       setSuccessMsg(`Indicator target "${createdTitle}" saved & live-synced to Field Default Form.`);
-      await loadAll();
+      await loadAll({ silent: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create target');
     } finally {
@@ -254,16 +381,28 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
     e.preventDefault();
     setSaving(true);
     setError(null);
+    setSuccessMsg(null);
     try {
+      const createdName = geoForm.name.trim();
+      const createdLevel = geoLevel;
       await apiFetch('/api/geography', {
         method: 'POST',
         body: JSON.stringify({
-          level: geoLevel,
+          level: createdLevel,
           ...geoForm,
+          name: createdName,
         }),
       });
       setGeoForm({ ...geoForm, name: '', population: '', totalHouseholds: '' });
-      await loadAll();
+      window.dispatchEvent(new Event('impactmis:flush-cloud-backup'));
+      const levelLabel =
+        createdLevel === 'DISTRICT'
+          ? 'District'
+          : createdLevel === 'TALUKA'
+            ? 'Taluka'
+            : 'Operational village';
+      setSuccessMsg(`${levelLabel} "${createdName}" saved permanently.`);
+      await loadAll({ silent: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save location');
     } finally {
@@ -272,48 +411,104 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
   }
 
   async function handleConfirmDelete() {
-    if (!confirmDelete) return;
+    if (!confirmDelete || confirmDelete.ids.length === 0) return;
     setDeleting(true);
     setError(null);
     setSuccessMsg(null);
+    const ownerId = getActiveDataOwnerId(user);
+    const { type, ids, label } = confirmDelete;
+    const isBulk = ids.length > 1;
+
     try {
-      const endpoint =
-        confirmDelete.type === 'project'
-          ? `/api/projects/${encodeURIComponent(confirmDelete.id)}`
-          : confirmDelete.type === 'activity'
-            ? `/api/activities/${encodeURIComponent(confirmDelete.id)}`
-            : `/api/targets/${encodeURIComponent(confirmDelete.id)}`;
-
-      await apiFetch(endpoint, { method: 'DELETE' });
-
-      if (confirmDelete.type === 'project') {
-        if (actForm.projectId === confirmDelete.id) {
+      if (type === 'project') {
+        if (isBulk) {
+          await apiFetch('/api/projects/bulk-delete', {
+            method: 'POST',
+            body: JSON.stringify({ ids }),
+          });
+        } else {
+          await apiFetch(`/api/projects/${encodeURIComponent(ids[0])}`, { method: 'DELETE' });
+        }
+        await purgeCachedProjectRecords(ownerId, { projectIds: ids }).catch(() => {});
+        if (ids.includes(actForm.projectId)) {
           setActForm((prev) => ({ ...prev, projectId: '' }));
         }
-        if (tgtForm.projectId === confirmDelete.id) {
+        if (ids.includes(tgtForm.projectId)) {
           setTgtForm((prev) => ({ ...prev, projectId: '', activityId: '' }));
         }
-        setSuccessMsg(`Project "${confirmDelete.label}" deleted successfully.`);
-      } else if (confirmDelete.type === 'activity') {
-        if (tgtForm.activityId === confirmDelete.id) {
+        setSelectedProjectIds((prev) => prev.filter((id) => !ids.includes(id)));
+        setSuccessMsg(
+          isBulk
+            ? `Deleted ${ids.length} project(s) permanently.`
+            : `Project "${label}" deleted successfully.`
+        );
+      } else if (type === 'activity') {
+        if (isBulk) {
+          await apiFetch('/api/activities/bulk-delete', {
+            method: 'POST',
+            body: JSON.stringify({ ids }),
+          });
+        } else {
+          await apiFetch(`/api/activities/${encodeURIComponent(ids[0])}`, { method: 'DELETE' });
+        }
+        await purgeCachedProjectRecords(ownerId, { activityIds: ids }).catch(() => {});
+        if (ids.includes(tgtForm.activityId)) {
           setTgtForm((prev) => ({ ...prev, activityId: '' }));
         }
-        setSuccessMsg(`Activity "${confirmDelete.label}" deleted successfully.`);
-      } else {
-        if (editingTarget?.id === confirmDelete.id) {
+        setSelectedActivityIds((prev) => prev.filter((id) => !ids.includes(id)));
+        setSuccessMsg(
+          isBulk
+            ? `Deleted ${ids.length} activity(ies) permanently.`
+            : `Activity "${label}" deleted successfully.`
+        );
+      } else if (type === 'target') {
+        if (isBulk) {
+          await apiFetch('/api/targets/bulk-delete', {
+            method: 'POST',
+            body: JSON.stringify({ ids }),
+          });
+        } else {
+          await apiFetch(`/api/targets/${encodeURIComponent(ids[0])}`, { method: 'DELETE' });
+        }
+        await purgeCachedProjectRecords(ownerId, { targetIds: ids }).catch(() => {});
+        if (editingTarget && ids.includes(editingTarget.id)) {
           setEditingTarget(null);
         }
-        window.dispatchEvent(new Event('impactmis:flush-cloud-backup'));
-        setSuccessMsg(`Indicator target "${confirmDelete.label}" deleted successfully.`);
+        setSelectedTargetIds((prev) => prev.filter((id) => !ids.includes(id)));
+        setSuccessMsg(
+          isBulk
+            ? `Deleted ${ids.length} indicator target(s) permanently.`
+            : `Indicator target "${label}" deleted successfully.`
+        );
+      } else {
+        if (isBulk) {
+          await apiFetch('/api/geography/villages/bulk-delete', {
+            method: 'POST',
+            body: JSON.stringify({ ids }),
+          });
+        } else {
+          await apiFetch(`/api/geography/villages/${encodeURIComponent(ids[0])}`, {
+            method: 'DELETE',
+          });
+        }
+        await purgeCachedProjectRecords(ownerId, { villageIds: ids }).catch(() => {});
+        if (ids.includes(tgtForm.villageId)) {
+          setTgtForm((prev) => ({ ...prev, villageId: '' }));
+        }
+        setSelectedVillageIds((prev) => prev.filter((id) => !ids.includes(id)));
+        setSuccessMsg(
+          isBulk
+            ? `Deleted ${ids.length} operational village(s) permanently.`
+            : `Village "${label}" deleted successfully.`
+        );
       }
 
+      window.dispatchEvent(new Event('impactmis:explicit-delete'));
       setConfirmDelete(null);
-      await loadAll();
+      await loadAll({ silent: true });
     } catch (err) {
       setError(
-        err instanceof Error
-          ? err.message
-          : `Failed to delete ${confirmDelete.type}`
+        err instanceof Error ? err.message : `Failed to delete selected ${type}(s)`
       );
       setConfirmDelete(null);
     } finally {
@@ -413,14 +608,36 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
       )}
 
       {error && (
-        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">
-          {error}
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+          <button
+            type="button"
+            aria-label="Dismiss error"
+            onClick={() => setError(null)}
+            className="rounded-lg p-1 text-red-500 hover:bg-red-100 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
       {successMsg && (
-        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm font-medium text-emerald-900">
-          {successMsg}
+        <div role="status" className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+            <span>{successMsg}</span>
+          </div>
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            onClick={() => setSuccessMsg(null)}
+            className="rounded-lg p-1 text-emerald-700 hover:bg-emerald-100 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -652,9 +869,63 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
           )}
 
           <div className="overflow-x-auto rounded-2xl border border-emerald-100 bg-white shadow-sm">
+            {canEdit && selectedProjectIds.length > 0 && (
+              <div
+                data-testid="projects-bulk-toolbar"
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-red-200 bg-red-50/90 px-4 py-2.5"
+              >
+                <span className="text-xs font-semibold text-red-900">
+                  {selectedProjectIds.length} project(s) selected
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() => setSelectedProjectIds([])}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() =>
+                      setConfirmDelete({
+                        type: 'project',
+                        ids: [...selectedProjectIds],
+                        label: `${selectedProjectIds.length} selected project(s)`,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete Selected ({selectedProjectIds.length})
+                  </button>
+                </div>
+              </div>
+            )}
             <table className="w-full text-left text-sm">
               <thead className="border-b border-emerald-100 bg-emerald-50/70 text-xs uppercase text-emerald-900">
                 <tr>
+                  {canEdit && (
+                    <th className="w-10 px-3 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all projects"
+                        checked={
+                          projects.length > 0 && selectedProjectIds.length === projects.length
+                        }
+                        onChange={() =>
+                          toggleSelectAll(
+                            projects.map((p) => p.id),
+                            selectedProjectIds,
+                            setSelectedProjectIds
+                          )
+                        }
+                        className="h-4 w-4 rounded border-emerald-400 text-emerald-700 focus:ring-emerald-600 cursor-pointer"
+                      />
+                    </th>
+                  )}
                   <th className="px-4 py-3 font-semibold">Code</th>
                   <th className="px-4 py-3 font-semibold">Project Name</th>
                   <th className="px-4 py-3 font-semibold">Sector &amp; Donor</th>
@@ -667,112 +938,194 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
               <tbody className="divide-y divide-slate-100">
                 {projects.length === 0 ? (
                   <tr>
-                    <td colSpan={canEdit ? 7 : 6} className="px-4 py-6 text-center text-slate-500">
+                    <td colSpan={canEdit ? 8 : 6} className="px-4 py-6 text-center text-slate-500">
                       No projects assigned to your account.
                     </td>
                   </tr>
                 ) : (
-                  projects.map((p) => (
-                    <tr key={p.id} className="hover:bg-emerald-50/30 transition-colors">
-                      <td className="px-4 py-3 font-mono text-xs font-semibold text-teal-800">
-                        {p.code}
-                      </td>
-                      <td className="px-4 py-3 font-medium text-slate-900">{p.name}</td>
-                      <td className="px-4 py-3 text-xs text-slate-600">
-                        {[p.sector, p.donorName].filter(Boolean).join(' · ') || '—'}
-                      </td>
-                      <td className="px-4 py-3 text-xs tabular-nums text-slate-600">
-                        {formatDateDDMMYYYY(p.startDate)} → {p.endDate ? formatDateDDMMYYYY(p.endDate) : 'Ongoing'}
-                      </td>
-                      <td className="px-4 py-3 text-right tabular-nums font-medium text-slate-800">
-                        {p.totalBudget.toLocaleString('en-IN')}
-                      </td>
-                      <td className="px-4 py-3 text-xs font-medium text-emerald-700">{p.status}</td>
-                      {canEdit && (
-                        <td className="px-4 py-3 text-right">
-                          <button
-                            type="button"
-                            aria-label={`Delete project ${p.name}`}
-                            onClick={() =>
-                              setConfirmDelete({
-                                type: 'project',
-                                id: p.id,
-                                label: `${p.code} — ${p.name}`,
-                              })
-                            }
-                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            Delete
-                          </button>
+                  projects.map((p) => {
+                    const isChecked = selectedProjectIds.includes(p.id);
+                    return (
+                      <tr
+                        key={p.id}
+                        className={`hover:bg-emerald-50/30 transition-colors ${isChecked ? 'bg-red-50/40' : ''}`}
+                      >
+                        {canEdit && (
+                          <td className="px-3 py-3">
+                            <input
+                              type="checkbox"
+                              aria-label={`Select project ${p.name}`}
+                              checked={isChecked}
+                              onChange={() => toggleSelection(p.id, setSelectedProjectIds)}
+                              className="h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600 cursor-pointer"
+                            />
+                          </td>
+                        )}
+                        <td className="px-4 py-3 font-mono text-xs font-semibold text-teal-800">
+                          {p.code}
                         </td>
-                      )}
-                    </tr>
-                  ))
+                        <td className="px-4 py-3 font-medium text-slate-900">{p.name}</td>
+                        <td className="px-4 py-3 text-xs text-slate-600">
+                          {[p.sector, p.donorName].filter(Boolean).join(' · ') || '—'}
+                        </td>
+                        <td className="px-4 py-3 text-xs tabular-nums text-slate-600">
+                          {formatDateDDMMYYYY(p.startDate)} → {p.endDate ? formatDateDDMMYYYY(p.endDate) : 'Ongoing'}
+                        </td>
+                        <td className="px-4 py-3 text-right tabular-nums font-medium text-slate-800">
+                          {p.totalBudget.toLocaleString('en-IN')}
+                        </td>
+                        <td className="px-4 py-3 text-xs font-medium text-emerald-700">{p.status}</td>
+                        {canEdit && (
+                          <td className="px-4 py-3 text-right">
+                            <button
+                              type="button"
+                              aria-label={`Delete project ${p.name}`}
+                              onClick={() =>
+                                setConfirmDelete({
+                                  type: 'project',
+                                  ids: [p.id],
+                                  label: `${p.code} — ${p.name}`,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Delete
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
           </div>
 
           <div className="overflow-x-auto rounded-2xl border border-emerald-100 bg-white shadow-sm">
-            <div className="border-b border-emerald-100 bg-emerald-50/70 px-4 py-2.5 text-xs font-bold uppercase text-emerald-900">
-              Configured Activities ({activities.length})
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-100 bg-emerald-50/70 px-4 py-2.5">
+              <div className="flex items-center gap-3">
+                {canEdit && (
+                  <input
+                    type="checkbox"
+                    aria-label="Select all activities"
+                    checked={
+                      activities.length > 0 && selectedActivityIds.length === activities.length
+                    }
+                    onChange={() =>
+                      toggleSelectAll(
+                        activities.map((a) => a.id),
+                        selectedActivityIds,
+                        setSelectedActivityIds
+                      )
+                    }
+                    className="h-4 w-4 rounded border-emerald-400 text-emerald-700 focus:ring-emerald-600 cursor-pointer"
+                  />
+                )}
+                <span className="text-xs font-bold uppercase text-emerald-900">
+                  Configured Activities ({activities.length})
+                </span>
+              </div>
+              {canEdit && selectedActivityIds.length > 0 && (
+                <div data-testid="activities-bulk-toolbar" className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() => setSelectedActivityIds([])}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() =>
+                      setConfirmDelete({
+                        type: 'activity',
+                        ids: [...selectedActivityIds],
+                        label: `${selectedActivityIds.length} selected activity(ies)`,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete Selected ({selectedActivityIds.length})
+                  </button>
+                </div>
+              )}
             </div>
             <table className="w-full text-left text-sm">
               <tbody className="divide-y divide-emerald-50">
                 {activities.length === 0 ? (
                   <tr>
-                    <td colSpan={canEdit ? 5 : 4} className="px-4 py-6 text-center text-slate-500">
+                    <td colSpan={canEdit ? 6 : 4} className="px-4 py-6 text-center text-slate-500">
                       No project activities configured yet.
                     </td>
                   </tr>
                 ) : (
-                  activities.map((a) => (
-                    <tr key={a.id} className="hover:bg-emerald-50/30 transition-colors">
-                      <td className="px-4 py-2.5 font-medium text-emerald-950">{a.name}</td>
-                      <td className="px-4 py-2.5 text-xs text-slate-600">{a.projectName}</td>
-                      <td className="px-4 py-2.5 text-xs text-slate-600">Unit: {a.unit}</td>
-                      <td className="px-4 py-2.5 text-xs font-semibold text-emerald-700">{a.category}</td>
-                      {canEdit && (
-                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              aria-label={`Edit activity ${a.name}`}
-                              onClick={() =>
-                                setEditingActivity({
-                                  id: a.id,
-                                  projectId: a.projectId,
-                                  name: a.name,
-                                  unit: a.unit,
-                                  category: a.category,
-                                })
-                              }
-                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors"
-                            >
-                              <Pencil className="h-3.5 w-3.5" />
-                              Edit
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`Delete activity ${a.name}`}
-                              onClick={() =>
-                                setConfirmDelete({
-                                  type: 'activity',
-                                  id: a.id,
-                                  label: a.name,
-                                })
-                              }
-                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                              Delete
-                            </button>
-                          </div>
-                        </td>
-                      )}
-                    </tr>
-                  ))
+                  activities.map((a) => {
+                    const isChecked = selectedActivityIds.includes(a.id);
+                    return (
+                      <tr
+                        key={a.id}
+                        className={`hover:bg-emerald-50/30 transition-colors ${isChecked ? 'bg-red-50/40' : ''}`}
+                      >
+                        {canEdit && (
+                          <td className="w-10 px-4 py-2.5">
+                            <input
+                              type="checkbox"
+                              aria-label={`Select activity ${a.name}`}
+                              checked={isChecked}
+                              onChange={() => toggleSelection(a.id, setSelectedActivityIds)}
+                              className="h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600 cursor-pointer"
+                            />
+                          </td>
+                        )}
+                        <td className="px-4 py-2.5 font-medium text-emerald-950">{a.name}</td>
+                        <td className="px-4 py-2.5 text-xs text-slate-600">{a.projectName}</td>
+                        <td className="px-4 py-2.5 text-xs text-slate-600">Unit: {a.unit}</td>
+                        <td className="px-4 py-2.5 text-xs font-semibold text-emerald-700">{a.category}</td>
+                        {canEdit && (
+                          <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                aria-label={`Edit activity ${a.name}`}
+                                onClick={() =>
+                                  setEditingActivity({
+                                    id: a.id,
+                                    projectId: a.projectId,
+                                    name: a.name,
+                                    unit: a.unit,
+                                    category: a.category,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Delete activity ${a.name}`}
+                                onClick={() =>
+                                  setConfirmDelete({
+                                    type: 'activity',
+                                    ids: [a.id],
+                                    label: a.name,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                Delete
+                              </button>
+                            </div>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -950,9 +1303,61 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
           )}
 
           <div className="overflow-x-auto rounded-2xl border border-emerald-100 bg-white shadow-sm">
+            {canEdit && selectedTargetIds.length > 0 && (
+              <div
+                data-testid="targets-bulk-toolbar"
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-red-200 bg-red-50/90 px-4 py-2.5"
+              >
+                <span className="text-xs font-semibold text-red-900">
+                  {selectedTargetIds.length} indicator target(s) selected
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() => setSelectedTargetIds([])}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() =>
+                      setConfirmDelete({
+                        type: 'target',
+                        ids: [...selectedTargetIds],
+                        label: `${selectedTargetIds.length} selected indicator target(s)`,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete Selected ({selectedTargetIds.length})
+                  </button>
+                </div>
+              </div>
+            )}
             <table className="w-full text-left text-sm">
               <thead className="border-b border-emerald-100 bg-emerald-50/70 text-xs uppercase text-emerald-900">
                 <tr>
+                  {canEdit && (
+                    <th className="w-10 px-3 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all indicator targets"
+                        checked={targets.length > 0 && selectedTargetIds.length === targets.length}
+                        onChange={() =>
+                          toggleSelectAll(
+                            targets.map((t) => t.id),
+                            selectedTargetIds,
+                            setSelectedTargetIds
+                          )
+                        }
+                        className="h-4 w-4 rounded border-emerald-400 text-emerald-700 focus:ring-emerald-600 cursor-pointer"
+                      />
+                    </th>
+                  )}
                   <th className="px-4 py-3 font-semibold">Indicator Target</th>
                   <th className="px-4 py-3 font-semibold">Project / Activity</th>
                   <th className="px-4 py-3 font-semibold">Level</th>
@@ -965,81 +1370,98 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
               <tbody className="divide-y divide-emerald-50">
                 {targets.length === 0 ? (
                   <tr>
-                    <td colSpan={canEdit ? 7 : 6} className="px-4 py-6 text-center text-slate-500">
+                    <td colSpan={canEdit ? 8 : 6} className="px-4 py-6 text-center text-slate-500">
                       No indicator targets configured yet.
                     </td>
                   </tr>
                 ) : (
-                  targets.map((t) => (
-                    <tr key={t.id} className="hover:bg-emerald-50/30 transition-colors">
-                      <td className="px-4 py-3 font-medium text-emerald-950">{t.title}</td>
-                      <td className="px-4 py-3 text-xs text-slate-600">
-                        {t.projectName}
-                        {t.activityName ? ` · ${t.activityName}` : ''}
-                      </td>
-                      <td className="px-4 py-3 text-xs font-semibold text-emerald-700">
-                        <div>{t.level}</div>
-                        <div className="text-[11px] font-normal text-slate-500">
-                          {t.geoLevel ?? 'VILLAGE'}
-                          {t.villageName ? ` · ${t.villageName}` : ''}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 text-right tabular-nums">
-                        {t.targetQuantity.toLocaleString('en-IN')} {t.unit}
-                      </td>
-                      <td className="px-4 py-3 text-right tabular-nums">
-                        {t.targetBeneficiaries.toLocaleString('en-IN')}
-                      </td>
-                      <td className="px-4 py-3 text-xs tabular-nums text-slate-500 whitespace-nowrap">
-                        {formatDateDDMMYYYY(t.periodStart)} → {formatDateDDMMYYYY(t.periodEnd)}
-                      </td>
-                      {canEdit && (
-                        <td className="px-4 py-3 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              aria-label={`Edit target ${t.title}`}
-                              onClick={() =>
-                                setEditingTarget({
-                                  id: t.id,
-                                  projectId: t.projectId,
-                                  activityId: t.activityId ?? '',
-                                  villageId: t.villageId ?? '',
-                                  geoLevel: t.geoLevel ?? 'VILLAGE',
-                                  level: t.level,
-                                  title: t.title,
-                                  unit: t.unit,
-                                  targetQuantity: String(t.targetQuantity),
-                                  targetBeneficiaries: String(t.targetBeneficiaries),
-                                  periodStart: t.periodStart,
-                                  periodEnd: t.periodEnd,
-                                })
-                              }
-                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
-                            >
-                              <Pencil className="h-3.5 w-3.5" />
-                              Edit
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`Delete target ${t.title}`}
-                              onClick={() =>
-                                setConfirmDelete({
-                                  type: 'target',
-                                  id: t.id,
-                                  label: t.title,
-                                })
-                              }
-                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors cursor-pointer"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                              Delete
-                            </button>
+                  targets.map((t) => {
+                    const isChecked = selectedTargetIds.includes(t.id);
+                    return (
+                      <tr
+                        key={t.id}
+                        className={`hover:bg-emerald-50/30 transition-colors ${isChecked ? 'bg-red-50/40' : ''}`}
+                      >
+                        {canEdit && (
+                          <td className="px-3 py-3">
+                            <input
+                              type="checkbox"
+                              aria-label={`Select target ${t.title}`}
+                              checked={isChecked}
+                              onChange={() => toggleSelection(t.id, setSelectedTargetIds)}
+                              className="h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600 cursor-pointer"
+                            />
+                          </td>
+                        )}
+                        <td className="px-4 py-3 font-medium text-emerald-950">{t.title}</td>
+                        <td className="px-4 py-3 text-xs text-slate-600">
+                          {t.projectName}
+                          {t.activityName ? ` · ${t.activityName}` : ''}
+                        </td>
+                        <td className="px-4 py-3 text-xs font-semibold text-emerald-700">
+                          <div>{t.level}</div>
+                          <div className="text-[11px] font-normal text-slate-500">
+                            {t.geoLevel ?? 'VILLAGE'}
+                            {t.villageName ? ` · ${t.villageName}` : ''}
                           </div>
                         </td>
-                      )}
-                    </tr>
-                  ))
+                        <td className="px-4 py-3 text-right tabular-nums">
+                          {t.targetQuantity.toLocaleString('en-IN')} {t.unit}
+                        </td>
+                        <td className="px-4 py-3 text-right tabular-nums">
+                          {t.targetBeneficiaries.toLocaleString('en-IN')}
+                        </td>
+                        <td className="px-4 py-3 text-xs tabular-nums text-slate-500 whitespace-nowrap">
+                          {formatDateDDMMYYYY(t.periodStart)} → {formatDateDDMMYYYY(t.periodEnd)}
+                        </td>
+                        {canEdit && (
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                aria-label={`Edit target ${t.title}`}
+                                onClick={() =>
+                                  setEditingTarget({
+                                    id: t.id,
+                                    projectId: t.projectId,
+                                    activityId: t.activityId ?? '',
+                                    villageId: t.villageId ?? '',
+                                    geoLevel: t.geoLevel ?? 'VILLAGE',
+                                    level: t.level,
+                                    title: t.title,
+                                    unit: t.unit,
+                                    targetQuantity: String(t.targetQuantity),
+                                    targetBeneficiaries: String(t.targetBeneficiaries),
+                                    periodStart: t.periodStart,
+                                    periodEnd: t.periodEnd,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Delete target ${t.title}`}
+                                onClick={() =>
+                                  setConfirmDelete({
+                                    type: 'target',
+                                    ids: [t.id],
+                                    label: t.title,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                Delete
+                              </button>
+                            </div>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -1149,41 +1571,132 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
           )}
 
           <div className="overflow-x-auto rounded-2xl border border-emerald-100 bg-white shadow-sm">
+            {canEdit && selectedVillageIds.length > 0 && (
+              <div
+                data-testid="villages-bulk-toolbar"
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-red-200 bg-red-50/90 px-4 py-2.5"
+              >
+                <span className="text-xs font-semibold text-red-900">
+                  {selectedVillageIds.length} operational village(s) selected
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() => setSelectedVillageIds([])}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() =>
+                      setConfirmDelete({
+                        type: 'village',
+                        ids: [...selectedVillageIds],
+                        label: `${selectedVillageIds.length} selected village(s)`,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete Selected ({selectedVillageIds.length})
+                  </button>
+                </div>
+              </div>
+            )}
             <table className="w-full text-left text-sm">
               <thead className="border-b border-emerald-100 bg-emerald-50/70 text-xs uppercase text-emerald-900">
                 <tr>
+                  {canEdit && (
+                    <th className="w-10 px-3 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all villages"
+                        checked={
+                          villages.length > 0 && selectedVillageIds.length === villages.length
+                        }
+                        onChange={() =>
+                          toggleSelectAll(
+                            villages.map((v) => v.id),
+                            selectedVillageIds,
+                            setSelectedVillageIds
+                          )
+                        }
+                        className="h-4 w-4 rounded border-emerald-400 text-emerald-700 focus:ring-emerald-600 cursor-pointer"
+                      />
+                    </th>
+                  )}
                   <th className="px-4 py-3 font-semibold">Village</th>
                   <th className="px-4 py-3 font-semibold">Taluka</th>
                   <th className="px-4 py-3 font-semibold">District</th>
                   <th className="px-4 py-3 font-semibold text-right">Population</th>
                   <th className="px-4 py-3 font-semibold text-right">Households</th>
                   <th className="px-4 py-3 font-semibold text-right">Coordinates</th>
+                  {canEdit && <th className="px-4 py-3 font-semibold text-right">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {villages.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                    <td colSpan={canEdit ? 8 : 6} className="px-4 py-6 text-center text-slate-500">
                       No villages assigned to your account.
                     </td>
                   </tr>
                 ) : (
-                  villages.map((v) => (
-                    <tr key={v.id}>
-                      <td className="px-4 py-3 font-medium text-slate-900">{v.name}</td>
-                      <td className="px-4 py-3 text-slate-600">{v.talukaName}</td>
-                      <td className="px-4 py-3 text-slate-600">{v.districtName}</td>
-                      <td className="px-4 py-3 text-right tabular-nums text-slate-700">
-                        {v.population?.toLocaleString('en-IN') ?? '—'}
-                      </td>
-                      <td className="px-4 py-3 text-right tabular-nums text-slate-700">
-                        {v.totalHouseholds?.toLocaleString('en-IN') ?? '—'}
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono text-xs text-slate-500">
-                        {v.latitude?.toFixed(3)}, {v.longitude?.toFixed(3)}
-                      </td>
-                    </tr>
-                  ))
+                  villages.map((v) => {
+                    const isChecked = selectedVillageIds.includes(v.id);
+                    return (
+                      <tr
+                        key={v.id}
+                        className={`hover:bg-emerald-50/30 transition-colors ${isChecked ? 'bg-red-50/40' : ''}`}
+                      >
+                        {canEdit && (
+                          <td className="px-3 py-3">
+                            <input
+                              type="checkbox"
+                              aria-label={`Select village ${v.name}`}
+                              checked={isChecked}
+                              onChange={() => toggleSelection(v.id, setSelectedVillageIds)}
+                              className="h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600 cursor-pointer"
+                            />
+                          </td>
+                        )}
+                        <td className="px-4 py-3 font-medium text-slate-900">{v.name}</td>
+                        <td className="px-4 py-3 text-slate-600">{v.talukaName}</td>
+                        <td className="px-4 py-3 text-slate-600">{v.districtName}</td>
+                        <td className="px-4 py-3 text-right tabular-nums text-slate-700">
+                          {v.population?.toLocaleString('en-IN') ?? '—'}
+                        </td>
+                        <td className="px-4 py-3 text-right tabular-nums text-slate-700">
+                          {v.totalHouseholds?.toLocaleString('en-IN') ?? '—'}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono text-xs text-slate-500">
+                          {v.latitude?.toFixed(3)}, {v.longitude?.toFixed(3)}
+                        </td>
+                        {canEdit && (
+                          <td className="px-4 py-3 text-right">
+                            <button
+                              type="button"
+                              aria-label={`Delete village ${v.name}`}
+                              onClick={() =>
+                                setConfirmDelete({
+                                  type: 'village',
+                                  ids: [v.id],
+                                  label: v.name,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Delete
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -1600,7 +2113,7 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
       )}
 
-      {/* In-App Delete Confirmation Modal */}
+      {/* In-App Delete / Bulk Delete Confirmation Modal */}
       {confirmDelete && (
         <div
           role="dialog"
@@ -1615,32 +2128,60 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
               <div className="space-y-1">
                 <h2 id="delete-confirm-title" className="text-base font-bold text-emerald-950">
-                  Delete{' '}
+                  {confirmDelete.ids.length > 1 ? 'Bulk Delete ' : 'Delete '}
                   {confirmDelete.type === 'project'
-                    ? 'Project'
+                    ? confirmDelete.ids.length > 1
+                      ? 'Projects'
+                      : 'Project'
                     : confirmDelete.type === 'activity'
-                      ? 'Project Activity'
-                      : 'Indicator Target'}
+                      ? confirmDelete.ids.length > 1
+                        ? 'Project Activities'
+                        : 'Project Activity'
+                      : confirmDelete.type === 'target'
+                        ? confirmDelete.ids.length > 1
+                          ? 'Indicator Targets'
+                          : 'Indicator Target'
+                        : confirmDelete.ids.length > 1
+                          ? 'Operational Villages'
+                          : 'Operational Village'}
                   ?
                 </h2>
                 <p className="text-sm text-slate-600">
-                  Are you sure you want to permanently delete{' '}
-                  <span className="font-semibold text-emerald-950">{confirmDelete.label}</span>?
+                  {confirmDelete.ids.length > 1 ? (
+                    <>
+                      Are you sure you want to delete{' '}
+                      <span className="font-semibold text-emerald-950">
+                        {confirmDelete.ids.length} records
+                      </span>
+                      ? This action cannot be undone.
+                    </>
+                  ) : (
+                    <>
+                      Are you sure you want to delete{' '}
+                      <span className="font-semibold text-emerald-950">{confirmDelete.label}</span>?
+                      This action cannot be undone.
+                    </>
+                  )}
                 </p>
                 {confirmDelete.type === 'project' ? (
                   <p className="text-xs text-red-700 bg-red-50 border border-red-100 rounded-lg p-2.5 mt-2">
-                    Deleting this project will also permanently remove its linked activities,
+                    Deleting project(s) will also permanently remove linked activities,
                     targets, forms, field submissions, and project finance entries.
                   </p>
                 ) : confirmDelete.type === 'target' ? (
                   <p className="text-xs text-red-700 bg-red-50 border border-red-100 rounded-lg p-2.5 mt-2">
-                    Deleting this indicator target will also remove any daily field activity entries
-                    logged specifically against this indicator.
+                    Deleting indicator target(s) will also remove any daily field activity entries
+                    logged specifically against those indicator(s).
+                  </p>
+                ) : confirmDelete.type === 'village' ? (
+                  <p className="text-xs text-slate-500 mt-1">
+                    Existing field submissions, grants, and targets will remain intact with the
+                    deleted village(s) unlinked.
                   </p>
                 ) : (
                   <p className="text-xs text-slate-500 mt-1">
-                    Existing field submissions and targets will remain intact with this activity
-                    unlinked.
+                    Existing field submissions and targets will remain intact with the deleted
+                    activity(ies) unlinked.
                   </p>
                 )}
               </div>
@@ -1651,7 +2192,7 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                 type="button"
                 disabled={deleting}
                 onClick={() => setConfirmDelete(null)}
-                className="rounded-xl border border-emerald-200 bg-white px-4 py-2 text-sm font-semibold text-emerald-900 hover:bg-emerald-50 disabled:opacity-60 transition-colors"
+                className="rounded-xl border border-emerald-200 bg-white px-4 py-2 text-sm font-semibold text-emerald-900 hover:bg-emerald-50 disabled:opacity-60 transition-colors cursor-pointer"
               >
                 Cancel
               </button>
@@ -1659,10 +2200,14 @@ export const ProjectsView: React.FC<{ user: AuthUser }> = ({ user }) => {
                 type="button"
                 disabled={deleting}
                 onClick={handleConfirmDelete}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-60 transition-colors"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-60 transition-colors cursor-pointer"
               >
                 {deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
-                {deleting ? 'Deleting...' : 'Confirm Delete'}
+                {deleting
+                  ? 'Deleting...'
+                  : confirmDelete.ids.length > 1
+                    ? `Delete ${confirmDelete.ids.length} Records`
+                    : 'Confirm Delete'}
               </button>
             </div>
           </div>

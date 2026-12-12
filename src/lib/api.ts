@@ -45,7 +45,8 @@ function isCacheableGetUrl(url: string): boolean {
     url.startsWith('/api/') &&
     !url.startsWith('/api/auth/') &&
     !url.startsWith('/api/cloud-backup/') &&
-    !url.startsWith('/api/org-backup/export')
+    !url.startsWith('/api/org-backup/export') &&
+    !url.startsWith('/api/finance/uc')
   );
 }
 

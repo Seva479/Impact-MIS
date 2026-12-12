@@ -1,12 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Calendar,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Download,
   FileSpreadsheet,
+  Filter,
   Loader2,
+  RotateCcw,
+  Search,
   X,
 } from 'lucide-react';
+import { apiFetch } from '../../lib/api';
 import {
   loadGrantUcMetadataFromFirestore,
   saveGrantUcMetadataInFirestore,
@@ -18,6 +25,16 @@ import {
   type UcCategoryKey,
   type UcReconciliationInput,
 } from '../../utils/ucExcelGenerator';
+import {
+  UC_DATE_FORMAT_OPTIONS,
+  buildUcApiUrl,
+  filterTransactionsByGrantPeriod,
+  formatGrantPeriodLabel,
+  formatIsoWithDisplayFormat,
+  validateGrantPeriodRange,
+  type UcDateDisplayFormat,
+} from '../../utils/ucPeriodFilter';
+import { DateInputDDMMYYYY } from '../common/DateInputDDMMYYYY';
 import type { AuthUser, FinancialTransaction, GrantConfig } from '../../types/mis';
 
 interface UcPreviewModalProps {
@@ -57,10 +74,55 @@ export const UcPreviewModal: React.FC<UcPreviewModalProps> = ({
   const [downloading, setDownloading] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
+  // Grant Period duration filter + search + pagination state
+  const [draftFromDate, setDraftFromDate] = useState<string>('');
+  const [draftToDate, setDraftToDate] = useState<string>('');
+  const [draftSearch, setDraftSearch] = useState<string>('');
+  const [appliedFromDate, setAppliedFromDate] = useState<string>('');
+  const [appliedToDate, setAppliedToDate] = useState<string>('');
+  const [appliedSearch, setAppliedSearch] = useState<string>('');
+  const [isCustomPeriodActive, setIsCustomPeriodActive] = useState<boolean>(false);
+  const [filterError, setFilterError] = useState<string | null>(null);
+  const [loadingFilteredUc, setLoadingFilteredUc] = useState<boolean>(false);
+  const [serverFilteredTxs, setServerFilteredTxs] = useState<FinancialTransaction[] | null>(null);
+  const [pagedTxs, setPagedTxs] = useState<FinancialTransaction[] | null>(null);
+  const [ucPage, setUcPage] = useState<number>(1);
+  const [ucTotalPages, setUcTotalPages] = useState<number>(1);
+  const [ucTotalCount, setUcTotalCount] = useState<number>(0);
+  const UC_PAGE_LIMIT = 8;
+
+  // Flexible Grant Period display format preference (persisted locally)
+  const [dateDisplayFormat, setDateDisplayFormat] = useState<UcDateDisplayFormat>(() => {
+    try {
+      const saved = window.localStorage.getItem('impactmis_uc_date_format_v1');
+      if (
+        saved === 'DD/MM/YYYY' ||
+        saved === 'MM/DD/YYYY' ||
+        saved === 'YYYY-MM-DD' ||
+        saved === 'DD MMM YYYY'
+      ) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'DD/MM/YYYY';
+  });
+
+  function handleChangeDateDisplayFormat(next: UcDateDisplayFormat) {
+    setDateDisplayFormat(next);
+    try {
+      window.localStorage.setItem('impactmis_uc_date_format_v1', next);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   useEffect(() => {
     if (open) {
       setSelectedGrantId(initialGrantId || grants[0]?.id || 'ALL_GRANTS');
       setSavedNotice(null);
+      setFilterError(null);
     }
   }, [open, initialGrantId, grants]);
 
@@ -71,7 +133,123 @@ export const UcPreviewModal: React.FC<UcPreviewModalProps> = ({
     return grants[0] ?? null;
   }, [grants, selectedGrantId]);
 
-  const grantTransactions = useMemo(() => {
+  const defaultPeriodStart = activeGrant?.periodStart || `${new Date().getFullYear()}-01-01`;
+  const defaultPeriodEnd = activeGrant?.periodEnd || `${new Date().getFullYear()}-12-31`;
+
+  // Sync Grant Period filter defaults whenever modal opens or selected grant changes
+  useEffect(() => {
+    if (!open) return;
+    setDraftFromDate(defaultPeriodStart);
+    setDraftToDate(defaultPeriodEnd);
+    setAppliedFromDate(defaultPeriodStart);
+    setAppliedToDate(defaultPeriodEnd);
+    setDraftSearch('');
+    setAppliedSearch('');
+    setIsCustomPeriodActive(false);
+    setFilterError(null);
+    setServerFilteredTxs(null);
+    setPagedTxs(null);
+    setUcPage(1);
+  }, [open, activeGrant?.id, defaultPeriodStart, defaultPeriodEnd]);
+
+  // Live inline validation whenever From Date or To Date changes
+  const liveValidation = useMemo(
+    () => validateGrantPeriodRange(draftFromDate, draftToDate),
+    [draftFromDate, draftToDate]
+  );
+
+  async function fetchFilteredUcFromApi(params: {
+    fromIso: string;
+    toIso: string;
+    search: string;
+    page: number;
+    markCustom: boolean;
+  }) {
+    setLoadingFilteredUc(true);
+    setFilterError(null);
+    try {
+      const url = buildUcApiUrl({
+        grantId: activeGrant?.id || undefined,
+        fromIso: params.fromIso,
+        toIso: params.toIso,
+        search: params.search,
+        page: params.page,
+        limit: UC_PAGE_LIMIT,
+      });
+      const res = await apiFetch<{
+        ok: boolean;
+        transactions: FinancialTransaction[];
+        pagedTransactions: FinancialTransaction[];
+        totalCount: number;
+        page: number;
+        totalPages: number;
+      }>(url);
+      setServerFilteredTxs(Array.isArray(res.transactions) ? res.transactions : []);
+      setPagedTxs(Array.isArray(res.pagedTransactions) ? res.pagedTransactions : []);
+      setUcTotalCount(Number(res.totalCount ?? 0));
+      setUcPage(Number(res.page ?? 1));
+      setUcTotalPages(Math.max(1, Number(res.totalPages ?? 1)));
+      setAppliedFromDate(params.fromIso);
+      setAppliedToDate(params.toIso);
+      setAppliedSearch(params.search);
+      setIsCustomPeriodActive(params.markCustom);
+    } catch (err) {
+      setFilterError(
+        err instanceof Error ? err.message : 'Failed to apply Grant Period filter.'
+      );
+    } finally {
+      setLoadingFilteredUc(false);
+    }
+  }
+
+  function handleApplyGrantPeriodFilter(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    const check = validateGrantPeriodRange(draftFromDate, draftToDate);
+    if (!check.valid) {
+      setFilterError(check.error || 'From Date must be on or before To Date.');
+      return;
+    }
+    void fetchFilteredUcFromApi({
+      fromIso: check.fromIso,
+      toIso: check.toIso,
+      search: draftSearch.trim(),
+      page: 1,
+      markCustom: true,
+    });
+  }
+
+  function handleClearGrantPeriodFilter() {
+    setDraftFromDate(defaultPeriodStart);
+    setDraftToDate(defaultPeriodEnd);
+    setDraftSearch('');
+    setAppliedFromDate(defaultPeriodStart);
+    setAppliedToDate(defaultPeriodEnd);
+    setAppliedSearch('');
+    setIsCustomPeriodActive(false);
+    setFilterError(null);
+    setServerFilteredTxs(null);
+    setPagedTxs(null);
+    setUcPage(1);
+    setUcTotalPages(1);
+    setUcTotalCount(0);
+  }
+
+  function handleChangeUcPage(nextPage: number) {
+    if (nextPage < 1 || nextPage > ucTotalPages) return;
+    if (serverFilteredTxs !== null) {
+      void fetchFilteredUcFromApi({
+        fromIso: appliedFromDate,
+        toIso: appliedToDate,
+        search: appliedSearch,
+        page: nextPage,
+        markCustom: isCustomPeriodActive,
+      });
+    } else {
+      setUcPage(nextPage);
+    }
+  }
+
+  const baseGrantTransactions = useMemo(() => {
     if (!activeGrant) return transactions;
     const matched = transactions.filter(
       (tx) =>
@@ -80,6 +258,28 @@ export const UcPreviewModal: React.FC<UcPreviewModalProps> = ({
     );
     return matched.length > 0 ? matched : transactions;
   }, [activeGrant, transactions]);
+
+  const grantTransactions = useMemo(() => {
+    if (serverFilteredTxs !== null) {
+      return serverFilteredTxs;
+    }
+    if (!isCustomPeriodActive) {
+      return baseGrantTransactions;
+    }
+    return filterTransactionsByGrantPeriod(baseGrantTransactions, appliedFromDate, appliedToDate);
+  }, [serverFilteredTxs, isCustomPeriodActive, baseGrantTransactions, appliedFromDate, appliedToDate]);
+
+  const displayLedgerRows = useMemo(() => {
+    if (pagedTxs !== null) return pagedTxs;
+    const start = (ucPage - 1) * UC_PAGE_LIMIT;
+    return grantTransactions.slice(start, start + UC_PAGE_LIMIT);
+  }, [pagedTxs, grantTransactions, ucPage]);
+
+  const effectiveTotalRecords = serverFilteredTxs !== null ? ucTotalCount : grantTransactions.length;
+  const effectiveTotalPages =
+    serverFilteredTxs !== null
+      ? ucTotalPages
+      : Math.max(1, Math.ceil(grantTransactions.length / UC_PAGE_LIMIT));
 
   const expenseItems = useMemo(
     () =>
@@ -166,6 +366,9 @@ export const UcPreviewModal: React.FC<UcPreviewModalProps> = ({
     };
   }, [open, activeGrant, computedFundsReceived, computedTotalExpense]);
 
+  const effectivePeriodStart = appliedFromDate || defaultPeriodStart;
+  const effectivePeriodEnd = appliedToDate || defaultPeriodEnd;
+
   const ucInput = useMemo(
     () => ({
       ngoName: user?.organizationName || 'Partner NGO',
@@ -174,15 +377,25 @@ export const UcPreviewModal: React.FC<UcPreviewModalProps> = ({
       grantTitle: activeGrant?.name || 'Consolidated Grant Portfolio',
       donorName: activeGrant?.donorName || 'Multiple Donors',
       theme,
-      periodStart: activeGrant?.periodStart || `${new Date().getFullYear()}-01-01`,
-      periodEnd: activeGrant?.periodEnd || `${new Date().getFullYear()}-12-31`,
+      periodStart: effectivePeriodStart,
+      periodEnd: effectivePeriodEnd,
       sanctionedAmount:
         activeGrant?.sanctionedAmount ??
         grants.reduce((sum, g) => sum + (Number(g.sanctionedAmount) || 0), 0),
       expenses: expenseItems,
       reconciliation,
     }),
-    [user?.organizationName, activeGrant, grantCode, theme, grants, expenseItems, reconciliation]
+    [
+      user?.organizationName,
+      activeGrant,
+      grantCode,
+      theme,
+      effectivePeriodStart,
+      effectivePeriodEnd,
+      grants,
+      expenseItems,
+      reconciliation,
+    ]
   );
 
   const model = useMemo(() => computeUcWorkbookModel(ucInput), [ucInput]);
@@ -328,7 +541,9 @@ export const UcPreviewModal: React.FC<UcPreviewModalProps> = ({
               </div>
               <div>
                 <span className="text-slate-500">Grant Period:</span>{' '}
-                <strong className="text-emerald-950">{model.header.grantPeriod}</strong>
+                <strong data-testid="uc-active-grant-period" className="text-emerald-950 tabular-nums">
+                  {formatGrantPeriodLabel(effectivePeriodStart, effectivePeriodEnd, dateDisplayFormat)}
+                </strong>
               </div>
               <div>
                 <span className="text-slate-500">Duration:</span>{' '}
@@ -342,6 +557,151 @@ export const UcPreviewModal: React.FC<UcPreviewModalProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Grant Period Duration Filter Bar */}
+          <form
+            onSubmit={handleApplyGrantPeriodFilter}
+            data-testid="uc-grant-period-filter"
+            className="rounded-2xl border border-emerald-200 bg-white p-4 shadow-xs space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <Calendar className="h-4 w-4 text-emerald-700 shrink-0" />
+                <span className="text-xs font-bold uppercase tracking-wider text-emerald-950">
+                  Grant Period:{' '}
+                  <span
+                    data-testid="uc-filter-grant-period-display"
+                    className="font-semibold text-emerald-700 tabular-nums normal-case"
+                  >
+                    {formatGrantPeriodLabel(
+                      draftFromDate || effectivePeriodStart,
+                      draftToDate || effectivePeriodEnd,
+                      dateDisplayFormat
+                    )}
+                  </span>
+                </span>
+                {/* Inline Date Format Switcher right where the Grant Period range is displayed */}
+                <label className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2 py-0.5 text-[11px] font-medium text-emerald-900">
+                  <span className="text-emerald-800/80">Format:</span>
+                  <select
+                    aria-label="Grant Period Display Format"
+                    data-testid="uc-date-format-select"
+                    value={dateDisplayFormat}
+                    onChange={(e) =>
+                      handleChangeDateDisplayFormat(e.target.value as UcDateDisplayFormat)
+                    }
+                    className="bg-transparent font-semibold text-emerald-950 focus:outline-none cursor-pointer"
+                  >
+                    {UC_DATE_FORMAT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {isCustomPeriodActive && (
+                <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-900">
+                  Filtered · {effectiveTotalRecords} matching record(s)
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 items-end">
+              <div>
+                <label
+                  htmlFor="uc-grant-period-from"
+                  className="block text-[11px] font-semibold uppercase tracking-wide text-emerald-900 mb-1"
+                >
+                  From Date (DD/MM/YYYY)
+                </label>
+                <DateInputDDMMYYYY
+                  id="uc-grant-period-from"
+                  aria-label="Grant Period From Date"
+                  value={draftFromDate}
+                  onChange={(iso) => {
+                    setDraftFromDate(iso);
+                    setFilterError(null);
+                  }}
+                  className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="uc-grant-period-to"
+                  className="block text-[11px] font-semibold uppercase tracking-wide text-emerald-900 mb-1"
+                >
+                  To Date (DD/MM/YYYY)
+                </label>
+                <DateInputDDMMYYYY
+                  id="uc-grant-period-to"
+                  aria-label="Grant Period To Date"
+                  value={draftToDate}
+                  onChange={(iso) => {
+                    setDraftToDate(iso);
+                    setFilterError(null);
+                  }}
+                  className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="uc-ledger-search"
+                  className="block text-[11px] font-semibold uppercase tracking-wide text-emerald-900 mb-1"
+                >
+                  Search Voucher / Head
+                </label>
+                <div className="relative flex items-center">
+                  <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400" />
+                  <input
+                    id="uc-ledger-search"
+                    type="text"
+                    placeholder="Voucher, head, vendor..."
+                    value={draftSearch}
+                    onChange={(e) => setDraftSearch(e.target.value)}
+                    className="w-full rounded-xl border border-emerald-200 bg-white pl-8 pr-3 py-2 text-xs text-emerald-950 focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={loadingFilteredUc || !liveValidation.valid}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 hover:bg-emerald-800 disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  {loadingFilteredUc ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Filter className="h-3.5 w-3.5" />
+                  )}
+                  Apply Filter
+                </button>
+                <button
+                  type="button"
+                  disabled={loadingFilteredUc}
+                  onClick={handleClearGrantPeriodFilter}
+                  className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 whitespace-nowrap shrink-0 hover:bg-slate-50 disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Clear Filter
+                </button>
+              </div>
+            </div>
+
+            {(!liveValidation.valid || filterError) && (
+              <div
+                role="alert"
+                data-testid="uc-period-validation-error"
+                className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>{filterError || liveValidation.error}</span>
+              </div>
+            )}
+          </form>
 
           {loadingMeta && (
             <div className="flex items-center gap-2 text-xs text-emerald-700">
@@ -398,6 +758,86 @@ export const UcPreviewModal: React.FC<UcPreviewModalProps> = ({
                       </tr>
                     );
                   })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Filtered UC Records Table with Pagination */}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-emerald-950">
+                UC Transactions in Grant Period ({effectiveTotalRecords})
+              </h3>
+              {effectiveTotalPages > 1 && (
+                <div className="flex items-center gap-1.5 text-xs">
+                  <button
+                    type="button"
+                    disabled={ucPage <= 1 || loadingFilteredUc}
+                    onClick={() => handleChangeUcPage(ucPage - 1)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-white px-2.5 py-1 font-semibold text-emerald-900 hover:bg-emerald-50 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                    Prev
+                  </button>
+                  <span className="px-1.5 tabular-nums text-slate-600">
+                    Page {ucPage} / {effectiveTotalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={ucPage >= effectiveTotalPages || loadingFilteredUc}
+                    onClick={() => handleChangeUcPage(ucPage + 1)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-white px-2.5 py-1 font-semibold text-emerald-900 hover:bg-emerald-50 disabled:opacity-40 cursor-pointer"
+                  >
+                    Next
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="overflow-x-auto rounded-xl border border-emerald-100">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-emerald-50/80 text-emerald-900 font-bold uppercase">
+                  <tr>
+                    <th className="px-3 py-2">Date</th>
+                    <th className="px-3 py-2">Voucher</th>
+                    <th className="px-3 py-2">Budget Head</th>
+                    <th className="px-3 py-2">Type</th>
+                    <th className="px-3 py-2 text-right">Amount (₹)</th>
+                    <th className="px-3 py-2">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-emerald-50">
+                  {displayLedgerRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-3 py-4 text-center text-slate-500">
+                        No UC records fall within Grant Period{' '}
+                        <span className="font-semibold text-emerald-900 tabular-nums">
+                          {formatGrantPeriodLabel(effectivePeriodStart, effectivePeriodEnd, dateDisplayFormat)}
+                        </span>
+                        .
+                      </td>
+                    </tr>
+                  ) : (
+                    displayLedgerRows.map((tx) => (
+                      <tr key={tx.id} className="hover:bg-emerald-50/30">
+                        <td className="px-3 py-2 tabular-nums whitespace-nowrap text-slate-700">
+                          {formatIsoWithDisplayFormat(tx.transactionDate, dateDisplayFormat)}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[11px] text-slate-700">
+                          {tx.voucherNumber || '—'}
+                        </td>
+                        <td className="px-3 py-2 font-medium text-emerald-950">
+                          {tx.budgetHead || tx.category}
+                        </td>
+                        <td className="px-3 py-2 text-slate-600">{tx.type}</td>
+                        <td className="px-3 py-2 text-right tabular-nums font-semibold text-emerald-950">
+                          {(Number(tx.amount) || 0).toLocaleString('en-IN')}
+                        </td>
+                        <td className="px-3 py-2 text-slate-600">{tx.status}</td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>

@@ -5,12 +5,14 @@ import {
   createMemoryStorageDriver,
   deletePersistentRecordExplicitly,
   getExplicitDeletions,
+  hasMissingCoreTablesOnServer,
   listPersistentRecordsForOwner,
   loadFullWorkspaceSnapshot,
   loadPersistentRecord,
   mergeApiPayloads,
   mergeRecordsByIdAndTimestamp,
   purgeCachedFinanceRecords,
+  purgeCachedProjectRecords,
   recordExplicitDeletion,
   saveFullWorkspaceSnapshot,
   savePersistentRecord,
@@ -237,3 +239,124 @@ test('purgeCachedFinanceRecords clears >500 locally-cached ledger entries and pr
   assert.equal(merged.preservedLocalData, false);
   assert.equal(merged.needsServerSync, false);
 });
+
+test('hasMissingCoreTablesOnServer and saveFullWorkspaceSnapshot block overwriting local master tables when server loses projects/targets/villages', async () => {
+  const driver = createMemoryStorageDriver();
+  setPersistentStorageDriverForTests(driver);
+
+  const owner = 'org:org_master_guard';
+  assert.equal(
+    hasMissingCoreTablesOnServer(
+      { projects: 3, targets: 4, villages: 6, financial_transactions: 10 },
+      { projects: 0, targets: 0, villages: 0, financial_transactions: 15 }
+    ),
+    true
+  );
+  assert.equal(
+    hasMissingCoreTablesOnServer(
+      { projects: 3, targets: 4, villages: 6 },
+      { projects: 3, targets: 4, villages: 6 }
+    ),
+    false
+  );
+
+  const initialSave = await saveFullWorkspaceSnapshot(owner, {
+    format: 'impactmis-org-backup-v1',
+    exportedAt: '2026-12-11T10:00:00.000Z',
+    organizationId: 'org_master_guard',
+    organizationName: 'Master Guard Org',
+    organizationSlug: 'master-guard',
+    totalRows: 15,
+    tableCounts: { projects: 3, targets: 4, villages: 6, financial_transactions: 2 },
+    chunks: [{ tableName: 'projects', rows: [{ id: 'p1' }, { id: 'p2' }, { id: 'p3' }] }],
+  });
+  assert.equal(initialSave.saved, true);
+
+  // Server has more total rows (e.g., finance entries), but projects/villages disappeared!
+  const partialServerSave = await saveFullWorkspaceSnapshot(owner, {
+    format: 'impactmis-org-backup-v1',
+    exportedAt: '2026-12-11T11:00:00.000Z',
+    organizationId: 'org_master_guard',
+    organizationName: 'Master Guard Org',
+    organizationSlug: 'master-guard',
+    totalRows: 25,
+    tableCounts: { projects: 0, targets: 0, villages: 0, financial_transactions: 25 },
+    chunks: [],
+  });
+  assert.equal(partialServerSave.saved, false);
+
+  const loaded = await loadFullWorkspaceSnapshot(owner);
+  assert.equal(loaded?.tableCounts.projects, 3);
+  assert.equal(loaded?.tableCounts.villages, 6);
+});
+
+test('purgeCachedProjectRecords removes deleted projects, activities, targets, and villages from IndexedDB caches and snapshots', async () => {
+  const driver = createMemoryStorageDriver();
+  setPersistentStorageDriverForTests(driver);
+
+  const owner = 'org:org_proj_purge';
+  await savePersistentRecord(owner, 'api:/api/projects', {
+    projects: [
+      { id: 'prj_1', name: 'Delete Me' },
+      { id: 'prj_2', name: 'Keep Me' },
+    ],
+  });
+  await savePersistentRecord(owner, 'api:/api/activities', {
+    activities: [
+      { id: 'act_1', projectId: 'prj_1', name: 'Child Activity' },
+      { id: 'act_2', projectId: 'prj_2', name: 'Keep Activity' },
+    ],
+  });
+  await savePersistentRecord(owner, 'api:/api/targets', {
+    targets: [
+      { id: 'tgt_1', projectId: 'prj_1', indicatorName: 'Delete Target' },
+      { id: 'tgt_2', projectId: 'prj_2', indicatorName: 'Keep Target' },
+    ],
+  });
+  await savePersistentRecord(owner, 'api:/api/geography', {
+    districts: [{ id: 'dist_1', name: 'Pune' }],
+    talukas: [{ id: 'tal_1', name: 'Haveli' }],
+    villages: [
+      { id: 'vil_1', name: 'Delete Village' },
+      { id: 'vil_2', name: 'Keep Village' },
+    ],
+  });
+  await saveFullWorkspaceSnapshot(owner, {
+    format: 'impactmis-org-backup-v1',
+    exportedAt: new Date().toISOString(),
+    organizationId: 'org_proj_purge',
+    organizationName: 'Project Purge Org',
+    organizationSlug: 'proj-purge',
+    totalRows: 8,
+    tableCounts: { projects: 2, activities: 2, targets: 2, villages: 2 },
+    chunks: [
+      { tableName: 'projects', rowCount: 2, rows: [{ id: 'prj_1' }, { id: 'prj_2' }] },
+      { tableName: 'activities', rowCount: 2, rows: [{ id: 'act_1' }, { id: 'act_2' }] },
+      { tableName: 'targets', rowCount: 2, rows: [{ id: 'tgt_1' }, { id: 'tgt_2' }] },
+      { tableName: 'villages', rowCount: 2, rows: [{ id: 'vil_1' }, { id: 'vil_2' }] },
+    ],
+  });
+
+  await purgeCachedProjectRecords(owner, {
+    projectIds: ['prj_1'],
+    activityIds: ['act_1'],
+    targetIds: ['tgt_1'],
+    villageIds: ['vil_1'],
+  });
+
+  const cachedProjects = await loadPersistentRecord<{ projects: Array<{ id: string }> }>(owner, 'api:/api/projects');
+  const cachedActivities = await loadPersistentRecord<{ activities: Array<{ id: string }> }>(owner, 'api:/api/activities');
+  const cachedTargets = await loadPersistentRecord<{ targets: Array<{ id: string }> }>(owner, 'api:/api/targets');
+  const cachedGeo = await loadPersistentRecord<{ villages: Array<{ id: string }> }>(owner, 'api:/api/geography');
+  const snap = await loadFullWorkspaceSnapshot(owner);
+  const tombstones = await getExplicitDeletions(owner);
+
+  assert.deepEqual(cachedProjects?.value.projects.map((p) => p.id), ['prj_2']);
+  assert.deepEqual(cachedActivities?.value.activities.map((a) => a.id), ['act_2']);
+  assert.deepEqual(cachedTargets?.value.targets.map((t) => t.id), ['tgt_2']);
+  assert.deepEqual(cachedGeo?.value.villages.map((v) => v.id), ['vil_2']);
+  assert.equal(snap?.tableCounts.projects, 1);
+  assert.equal(snap?.tableCounts.villages, 1);
+  assert.ok(tombstones.has('prj_1') && tombstones.has('act_1') && tombstones.has('tgt_1') && tombstones.has('vil_1'));
+});
+

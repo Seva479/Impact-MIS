@@ -2345,7 +2345,7 @@ apiRouter.get('/geography', requireAuth, (req: AuthedRequest, res) => {
 apiRouter.post(
   '/geography',
   requireRole(LEADERSHIP_ROLES),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const orgId = req.authUser!.organizationId!;
     const b = req.body ?? {};
     const level = String(b.level ?? '');
@@ -2365,6 +2365,7 @@ apiRouter.post(
           name,
           b.state ? String(b.state).trim() : null
         );
+        await flushCloudSqlSnapshotNow();
         res.status(201).json({ id, name });
         return;
       }
@@ -2382,6 +2383,7 @@ apiRouter.post(
           districtId,
           name
         );
+        await flushCloudSqlSnapshotNow();
         res.status(201).json({ id, name });
         return;
       }
@@ -2408,6 +2410,7 @@ apiRouter.post(
           b.population ? Number(b.population) : null,
           b.totalHouseholds ? Number(b.totalHouseholds) : null
         );
+        await flushCloudSqlSnapshotNow();
         res.status(201).json({ id, name });
         return;
       }
@@ -2416,6 +2419,138 @@ apiRouter.post(
     } catch {
       res.status(400).json({ error: 'Location already exists or invalid parameters' });
     }
+  }
+);
+
+apiRouter.delete(
+  '/geography/villages/:id',
+  requireRole(LEADERSHIP_ROLES),
+  async (req: AuthedRequest, res) => {
+    const orgId = req.authUser?.organizationId;
+    const villageId = String(req.params.id ?? '').trim();
+    if (!orgId || !villageId) {
+      res.status(400).json({ error: 'Invalid village identifier' });
+      return;
+    }
+
+    const existing = db
+      .prepare(`SELECT id, name FROM villages WHERE id = ? AND organization_id = ?`)
+      .get(villageId, orgId) as { id: string; name: string } | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Village not found' });
+      return;
+    }
+
+    db.exec('BEGIN');
+    try {
+      db.prepare(`UPDATE daily_activity_entries SET village_id = NULL WHERE village_id = ? AND organization_id = ?`).run(villageId, orgId);
+      db.prepare(`UPDATE form_submissions SET village_id = NULL WHERE village_id = ? AND organization_id = ?`).run(villageId, orgId);
+      db.prepare(`UPDATE financial_transactions SET village_id = NULL WHERE village_id = ? AND organization_id = ?`).run(villageId, orgId);
+      db.prepare(`UPDATE grants SET village_id = NULL WHERE village_id = ? AND organization_id = ?`).run(villageId, orgId);
+      db.prepare(`UPDATE targets SET village_id = NULL WHERE village_id = ? AND organization_id = ?`).run(villageId, orgId);
+      db.prepare(`DELETE FROM user_assignments WHERE village_id = ? AND organization_id = ?`).run(villageId, orgId);
+
+      const result = db
+        .prepare(`DELETE FROM villages WHERE id = ? AND organization_id = ?`)
+        .run(villageId, orgId);
+
+      if (result.changes === 0) {
+        db.exec('ROLLBACK');
+        res.status(404).json({ error: 'Village not found' });
+        return;
+      }
+
+      db.prepare(
+        `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+         VALUES (?, ?, ?, 'VILLAGE_DELETED', 'VILLAGE', ?, ?, ?)`
+      ).run(
+        uid('aud'),
+        orgId,
+        req.authUser!.id,
+        villageId,
+        JSON.stringify({ name: existing.name }),
+        new Date().toISOString()
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    await flushCloudSqlSnapshotNow({ allowShrink: true });
+    res.json({ ok: true, id: villageId, deletedCount: 1 });
+  }
+);
+
+apiRouter.post(
+  '/geography/villages/bulk-delete',
+  requireRole(LEADERSHIP_ROLES),
+  async (req: AuthedRequest, res) => {
+    const orgId = req.authUser?.organizationId;
+    if (!orgId) {
+      res.status(400).json({ error: 'Organization context required' });
+      return;
+    }
+
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const cleanIds: string[] = Array.from(
+      new Set<string>(rawIds.map((id: unknown) => String(id ?? '').trim()).filter(Boolean))
+    );
+    if (cleanIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one village to delete.' });
+      return;
+    }
+    if (cleanIds.length > 2000) {
+      res.status(400).json({ error: 'Cannot delete more than 2,000 villages at once.' });
+      return;
+    }
+
+    const deletedIds: string[] = [];
+    db.exec('BEGIN');
+    try {
+      for (const villageId of cleanIds) {
+        const existing = db
+          .prepare(`SELECT id FROM villages WHERE id = ? AND organization_id = ?`)
+          .get(villageId, orgId) as { id: string } | undefined;
+        if (!existing) continue;
+
+        db.prepare(`UPDATE daily_activity_entries SET village_id = NULL WHERE village_id = ? AND organization_id = ?`).run(villageId, orgId);
+        db.prepare(`UPDATE form_submissions SET village_id = NULL WHERE village_id = ? AND organization_id = ?`).run(villageId, orgId);
+        db.prepare(`UPDATE financial_transactions SET village_id = NULL WHERE village_id = ? AND organization_id = ?`).run(villageId, orgId);
+        db.prepare(`UPDATE grants SET village_id = NULL WHERE village_id = ? AND organization_id = ?`).run(villageId, orgId);
+        db.prepare(`UPDATE targets SET village_id = NULL WHERE village_id = ? AND organization_id = ?`).run(villageId, orgId);
+        db.prepare(`DELETE FROM user_assignments WHERE village_id = ? AND organization_id = ?`).run(villageId, orgId);
+
+        const delRes = db
+          .prepare(`DELETE FROM villages WHERE id = ? AND organization_id = ?`)
+          .run(villageId, orgId);
+        if (Number(delRes.changes ?? 0) > 0) {
+          deletedIds.push(villageId);
+        }
+      }
+
+      if (deletedIds.length > 0) {
+        db.prepare(
+          `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+           VALUES (?, ?, ?, 'VILLAGES_BULK_DELETED', 'VILLAGE', ?, ?, ?)`
+        ).run(
+          uid('aud'),
+          orgId,
+          req.authUser!.id,
+          deletedIds[0],
+          JSON.stringify({ deletedCount: deletedIds.length, sampleIds: deletedIds.slice(0, 25) }),
+          new Date().toISOString()
+        );
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    await flushCloudSqlSnapshotNow({ allowShrink: true });
+    res.json({ ok: true, deletedCount: deletedIds.length, deletedIds });
   }
 );
 
@@ -2464,7 +2599,7 @@ apiRouter.get('/projects', requireAuth, (req: AuthedRequest, res) => {
 apiRouter.post(
   '/projects',
   requireRole(LEADERSHIP_ROLES),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const orgId = req.authUser!.organizationId!;
     const b = req.body ?? {};
     const code = String(b.code ?? '').trim().toUpperCase();
@@ -2514,14 +2649,90 @@ apiRouter.post(
       new Date().toISOString()
     );
 
+    await flushCloudSqlSnapshotNow();
     res.status(201).json({ id, code, name });
+  }
+);
+
+apiRouter.post(
+  '/projects/bulk-delete',
+  requireRole(LEADERSHIP_ROLES),
+  async (req: AuthedRequest, res) => {
+    const orgId = req.authUser?.organizationId;
+    if (!orgId) {
+      res.status(400).json({ error: 'Organization context required' });
+      return;
+    }
+
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const cleanIds: string[] = Array.from(
+      new Set<string>(rawIds.map((id: unknown) => String(id ?? '').trim()).filter(Boolean))
+    );
+    if (cleanIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one project to delete.' });
+      return;
+    }
+    if (cleanIds.length > 500) {
+      res.status(400).json({ error: 'Cannot delete more than 500 projects at once.' });
+      return;
+    }
+
+    const deletedIds: string[] = [];
+    db.exec('BEGIN');
+    try {
+      for (const projectId of cleanIds) {
+        const existing = db
+          .prepare(`SELECT id FROM projects WHERE id = ? AND organization_id = ?`)
+          .get(projectId, orgId) as { id: string } | undefined;
+        if (!existing) continue;
+
+        db.prepare(`DELETE FROM daily_activity_entries WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+        db.prepare(`DELETE FROM form_submissions WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+        db.prepare(`DELETE FROM bulk_import_jobs WHERE form_id IN (SELECT id FROM form_templates WHERE project_id = ? AND organization_id = ?)`).run(projectId, orgId);
+        db.prepare(`DELETE FROM dashboard_widgets WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+        db.prepare(`DELETE FROM form_templates WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+        db.prepare(`DELETE FROM financial_transactions WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+        db.prepare(`DELETE FROM grants WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+        db.prepare(`DELETE FROM targets WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+        db.prepare(`DELETE FROM user_assignments WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+        db.prepare(`DELETE FROM activities WHERE project_id = ? AND organization_id = ?`).run(projectId, orgId);
+
+        const delRes = db
+          .prepare(`DELETE FROM projects WHERE id = ? AND organization_id = ?`)
+          .run(projectId, orgId);
+        if (Number(delRes.changes ?? 0) > 0) {
+          deletedIds.push(projectId);
+        }
+      }
+
+      if (deletedIds.length > 0) {
+        db.prepare(
+          `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+           VALUES (?, ?, ?, 'PROJECTS_BULK_DELETED', 'PROJECT', ?, ?, ?)`
+        ).run(
+          uid('aud'),
+          orgId,
+          req.authUser!.id,
+          deletedIds[0],
+          JSON.stringify({ deletedCount: deletedIds.length, sampleIds: deletedIds.slice(0, 25) }),
+          new Date().toISOString()
+        );
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    await flushCloudSqlSnapshotNow({ allowShrink: true });
+    res.json({ ok: true, deletedCount: deletedIds.length, deletedIds });
   }
 );
 
 apiRouter.delete(
   '/projects/:id',
   requireRole(LEADERSHIP_ROLES),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const orgId = req.authUser?.organizationId;
     const projectId = String(req.params.id ?? '').trim();
     if (!orgId || !projectId) {
@@ -2578,6 +2789,7 @@ apiRouter.delete(
       throw err;
     }
 
+    await flushCloudSqlSnapshotNow({ allowShrink: true });
     res.json({ ok: true, id: projectId });
   }
 );
@@ -2610,7 +2822,7 @@ apiRouter.get('/activities', requireAuth, (req: AuthedRequest, res) => {
 apiRouter.post(
   '/activities',
   requireRole(LEADERSHIP_ROLES),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const orgId = req.authUser!.organizationId!;
     const b = req.body ?? {};
     const projectId = String(b.projectId ?? '');
@@ -2642,14 +2854,85 @@ apiRouter.post(
         : 'OUTPUT'
     );
 
+    await flushCloudSqlSnapshotNow();
     res.status(201).json({ id, name });
+  }
+);
+
+apiRouter.post(
+  '/activities/bulk-delete',
+  requireRole(LEADERSHIP_ROLES),
+  async (req: AuthedRequest, res) => {
+    const orgId = req.authUser?.organizationId;
+    if (!orgId) {
+      res.status(400).json({ error: 'Organization context required' });
+      return;
+    }
+
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const cleanIds: string[] = Array.from(
+      new Set<string>(rawIds.map((id: unknown) => String(id ?? '').trim()).filter(Boolean))
+    );
+    if (cleanIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one activity to delete.' });
+      return;
+    }
+    if (cleanIds.length > 2000) {
+      res.status(400).json({ error: 'Cannot delete more than 2,000 activities at once.' });
+      return;
+    }
+
+    const deletedIds: string[] = [];
+    db.exec('BEGIN');
+    try {
+      for (const activityId of cleanIds) {
+        const existing = db
+          .prepare(`SELECT id FROM activities WHERE id = ? AND organization_id = ?`)
+          .get(activityId, orgId) as { id: string } | undefined;
+        if (!existing) continue;
+
+        db.prepare(`UPDATE daily_activity_entries SET activity_id = NULL WHERE activity_id = ? AND organization_id = ?`).run(activityId, orgId);
+        db.prepare(`UPDATE form_submissions SET activity_id = NULL WHERE activity_id = ? AND organization_id = ?`).run(activityId, orgId);
+        db.prepare(`UPDATE financial_transactions SET activity_id = NULL WHERE activity_id = ? AND organization_id = ?`).run(activityId, orgId);
+        db.prepare(`UPDATE form_templates SET activity_id = NULL WHERE activity_id = ? AND organization_id = ?`).run(activityId, orgId);
+        db.prepare(`UPDATE targets SET activity_id = NULL WHERE activity_id = ? AND organization_id = ?`).run(activityId, orgId);
+
+        const delRes = db
+          .prepare(`DELETE FROM activities WHERE id = ? AND organization_id = ?`)
+          .run(activityId, orgId);
+        if (Number(delRes.changes ?? 0) > 0) {
+          deletedIds.push(activityId);
+        }
+      }
+
+      if (deletedIds.length > 0) {
+        db.prepare(
+          `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+           VALUES (?, ?, ?, 'ACTIVITIES_BULK_DELETED', 'ACTIVITY', ?, ?, ?)`
+        ).run(
+          uid('aud'),
+          orgId,
+          req.authUser!.id,
+          deletedIds[0],
+          JSON.stringify({ deletedCount: deletedIds.length, sampleIds: deletedIds.slice(0, 25) }),
+          new Date().toISOString()
+        );
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    await flushCloudSqlSnapshotNow({ allowShrink: true });
+    res.json({ ok: true, deletedCount: deletedIds.length, deletedIds });
   }
 );
 
 apiRouter.patch(
   '/activities/:id',
   requireRole(LEADERSHIP_ROLES),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const orgId = req.authUser?.organizationId;
     const activityId = String(req.params.id ?? '').trim();
     if (!orgId || !activityId) {
@@ -2712,6 +2995,7 @@ apiRouter.patch(
       new Date().toISOString()
     );
 
+    await flushCloudSqlSnapshotNow();
     res.json({ ok: true, id: activityId, projectId, name, unit, category });
   }
 );
@@ -2719,7 +3003,7 @@ apiRouter.patch(
 apiRouter.delete(
   '/activities/:id',
   requireRole(LEADERSHIP_ROLES),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const orgId = req.authUser?.organizationId;
     const activityId = String(req.params.id ?? '').trim();
     if (!orgId || !activityId) {
@@ -2771,6 +3055,7 @@ apiRouter.delete(
       throw err;
     }
 
+    await flushCloudSqlSnapshotNow({ allowShrink: true });
     res.json({ ok: true, id: activityId });
   }
 );
@@ -2822,7 +3107,7 @@ apiRouter.get('/targets', requireAuth, (req: AuthedRequest, res) => {
 apiRouter.post(
   '/targets',
   requireRole(LEADERSHIP_ROLES),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const orgId = req.authUser!.organizationId!;
     const b = req.body ?? {};
     const projectId = String(b.projectId ?? '');
@@ -2904,14 +3189,80 @@ apiRouter.post(
       new Date().toISOString()
     );
 
+    await flushCloudSqlSnapshotNow();
     res.status(201).json({ id, title, geoLevel, periodStart, periodEnd });
+  }
+);
+
+apiRouter.post(
+  '/targets/bulk-delete',
+  requireRole(LEADERSHIP_ROLES),
+  async (req: AuthedRequest, res) => {
+    const orgId = req.authUser?.organizationId;
+    if (!orgId) {
+      res.status(400).json({ error: 'Organization context required' });
+      return;
+    }
+
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const cleanIds: string[] = Array.from(
+      new Set<string>(rawIds.map((id: unknown) => String(id ?? '').trim()).filter(Boolean))
+    );
+    if (cleanIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one indicator target to delete.' });
+      return;
+    }
+    if (cleanIds.length > 2000) {
+      res.status(400).json({ error: 'Cannot delete more than 2,000 indicator targets at once.' });
+      return;
+    }
+
+    const deletedIds: string[] = [];
+    db.exec('BEGIN');
+    try {
+      for (const targetId of cleanIds) {
+        const existing = db
+          .prepare(`SELECT id FROM targets WHERE id = ? AND organization_id = ?`)
+          .get(targetId, orgId) as { id: string } | undefined;
+        if (!existing) continue;
+
+        db.prepare(`DELETE FROM daily_activity_entries WHERE target_id = ? AND organization_id = ?`).run(targetId, orgId);
+        const delRes = db
+          .prepare(`DELETE FROM targets WHERE id = ? AND organization_id = ?`)
+          .run(targetId, orgId);
+        if (Number(delRes.changes ?? 0) > 0) {
+          deletedIds.push(targetId);
+        }
+      }
+
+      if (deletedIds.length > 0) {
+        db.prepare(
+          `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
+           VALUES (?, ?, ?, 'TARGETS_BULK_DELETED', 'TARGET', ?, ?, ?)`
+        ).run(
+          uid('aud'),
+          orgId,
+          req.authUser!.id,
+          deletedIds[0],
+          JSON.stringify({ deletedCount: deletedIds.length, sampleIds: deletedIds.slice(0, 25) }),
+          new Date().toISOString()
+        );
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    await flushCloudSqlSnapshotNow({ allowShrink: true });
+    res.json({ ok: true, deletedCount: deletedIds.length, deletedIds });
   }
 );
 
 apiRouter.patch(
   '/targets/:id',
   requireRole(LEADERSHIP_ROLES),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const orgId = req.authUser?.organizationId;
     const targetId = String(req.params.id ?? '').trim();
     if (!orgId || !targetId) {
@@ -3060,6 +3411,7 @@ apiRouter.patch(
       new Date().toISOString()
     );
 
+    await flushCloudSqlSnapshotNow();
     res.json({ ok: true, id: targetId });
   }
 );
@@ -3067,7 +3419,7 @@ apiRouter.patch(
 apiRouter.delete(
   '/targets/:id',
   requireRole(LEADERSHIP_ROLES),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const orgId = req.authUser?.organizationId;
     const targetId = String(req.params.id ?? '').trim();
     if (!orgId || !targetId) {
@@ -3112,6 +3464,7 @@ apiRouter.delete(
       new Date().toISOString()
     );
 
+    await flushCloudSqlSnapshotNow({ allowShrink: true });
     res.json({
       deleted: true,
       id: targetId,
@@ -3124,7 +3477,7 @@ apiRouter.delete(
 apiRouter.post(
   '/workspace/master-bulk-import',
   requireRole(LEADERSHIP_ROLES),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const orgId = req.authUser?.organizationId;
     if (!orgId || !db.prepare(`SELECT id FROM organizations WHERE id = ?`).get(orgId)) {
       res.status(400).json({ error: 'Your NGO workspace was not found. Please sign in again.' });
@@ -3466,6 +3819,7 @@ apiRouter.post(
       throw err;
     }
 
+    await flushCloudSqlSnapshotNow();
     res.json({ ok: true, summary });
   }
 );
