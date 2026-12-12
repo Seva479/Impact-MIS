@@ -419,17 +419,36 @@ export const ProjectsView: React.FC<{ user: AuthUser; cloudSyncRevision?: number
     const { type, ids, label } = confirmDelete;
     const isBulk = ids.length > 1;
 
+    // Treat 404 / "not found" during an explicit delete as already removed on the server
+    // so stale or locally-cached ghost records are always purged from IndexedDB and the UI.
+    const execDeleteRequest = async (url: string, options: RequestInit) => {
+      try {
+        await apiFetch(url, options);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (/\bnot found\b|\(404\)/i.test(msg)) {
+          return;
+        }
+        throw err;
+      }
+    };
+
     try {
       if (type === 'project') {
         if (isBulk) {
-          await apiFetch('/api/projects/bulk-delete', {
+          await execDeleteRequest('/api/projects/bulk-delete', {
             method: 'POST',
             body: JSON.stringify({ ids }),
           });
         } else {
-          await apiFetch(`/api/projects/${encodeURIComponent(ids[0])}`, { method: 'DELETE' });
+          await execDeleteRequest(`/api/projects/${encodeURIComponent(ids[0])}`, {
+            method: 'DELETE',
+          });
         }
         await purgeCachedProjectRecords(ownerId, { projectIds: ids }).catch(() => {});
+        setProjects((prev) => prev.filter((p) => !ids.includes(p.id)));
+        setActivities((prev) => prev.filter((a) => !ids.includes(a.projectId)));
+        setTargets((prev) => prev.filter((t) => !ids.includes(t.projectId)));
         if (ids.includes(actForm.projectId)) {
           setActForm((prev) => ({ ...prev, projectId: '' }));
         }
@@ -444,14 +463,17 @@ export const ProjectsView: React.FC<{ user: AuthUser; cloudSyncRevision?: number
         );
       } else if (type === 'activity') {
         if (isBulk) {
-          await apiFetch('/api/activities/bulk-delete', {
+          await execDeleteRequest('/api/activities/bulk-delete', {
             method: 'POST',
             body: JSON.stringify({ ids }),
           });
         } else {
-          await apiFetch(`/api/activities/${encodeURIComponent(ids[0])}`, { method: 'DELETE' });
+          await execDeleteRequest(`/api/activities/${encodeURIComponent(ids[0])}`, {
+            method: 'DELETE',
+          });
         }
         await purgeCachedProjectRecords(ownerId, { activityIds: ids }).catch(() => {});
+        setActivities((prev) => prev.filter((a) => !ids.includes(a.id)));
         if (ids.includes(tgtForm.activityId)) {
           setTgtForm((prev) => ({ ...prev, activityId: '' }));
         }
@@ -463,14 +485,17 @@ export const ProjectsView: React.FC<{ user: AuthUser; cloudSyncRevision?: number
         );
       } else if (type === 'target') {
         if (isBulk) {
-          await apiFetch('/api/targets/bulk-delete', {
+          await execDeleteRequest('/api/targets/bulk-delete', {
             method: 'POST',
             body: JSON.stringify({ ids }),
           });
         } else {
-          await apiFetch(`/api/targets/${encodeURIComponent(ids[0])}`, { method: 'DELETE' });
+          await execDeleteRequest(`/api/targets/${encodeURIComponent(ids[0])}`, {
+            method: 'DELETE',
+          });
         }
         await purgeCachedProjectRecords(ownerId, { targetIds: ids }).catch(() => {});
+        setTargets((prev) => prev.filter((t) => !ids.includes(t.id)));
         if (editingTarget && ids.includes(editingTarget.id)) {
           setEditingTarget(null);
         }
@@ -482,16 +507,17 @@ export const ProjectsView: React.FC<{ user: AuthUser; cloudSyncRevision?: number
         );
       } else {
         if (isBulk) {
-          await apiFetch('/api/geography/villages/bulk-delete', {
+          await execDeleteRequest('/api/geography/villages/bulk-delete', {
             method: 'POST',
             body: JSON.stringify({ ids }),
           });
         } else {
-          await apiFetch(`/api/geography/villages/${encodeURIComponent(ids[0])}`, {
+          await execDeleteRequest(`/api/geography/villages/${encodeURIComponent(ids[0])}`, {
             method: 'DELETE',
           });
         }
         await purgeCachedProjectRecords(ownerId, { villageIds: ids }).catch(() => {});
+        setVillages((prev) => prev.filter((v) => !ids.includes(v.id)));
         if (ids.includes(tgtForm.villageId)) {
           setTgtForm((prev) => ({ ...prev, villageId: '' }));
         }

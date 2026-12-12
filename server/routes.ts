@@ -2438,7 +2438,7 @@ apiRouter.delete(
       .get(villageId, orgId) as { id: string; name: string } | undefined;
 
     if (!existing) {
-      res.status(404).json({ error: 'Village not found' });
+      res.json({ ok: true, deleted: true, alreadyRemoved: true, id: villageId, deletedCount: 0 });
       return;
     }
 
@@ -2745,7 +2745,7 @@ apiRouter.delete(
       .get(projectId, orgId) as { id: string; code: string; name: string } | undefined;
 
     if (!existing) {
-      res.status(404).json({ error: 'Project not found' });
+      res.json({ ok: true, deleted: true, alreadyRemoved: true, id: projectId });
       return;
     }
 
@@ -3016,7 +3016,7 @@ apiRouter.delete(
       .get(activityId, orgId) as { id: string; projectId: string; name: string } | undefined;
 
     if (!existing) {
-      res.status(404).json({ error: 'Activity not found' });
+      res.json({ ok: true, deleted: true, alreadyRemoved: true, id: activityId });
       return;
     }
 
@@ -3295,37 +3295,42 @@ apiRouter.patch(
         }
       | undefined;
 
-    if (!existing) {
-      res.status(404).json({ error: 'Indicator target not found' });
-      return;
-    }
-
     const b = req.body ?? {};
-    const projectId = b.projectId !== undefined ? String(b.projectId).trim() : existing.projectId;
+    const projectId = b.projectId !== undefined ? String(b.projectId).trim() : (existing?.projectId ?? '');
     const activityId =
-      b.activityId !== undefined ? (String(b.activityId).trim() || null) : existing.activityId;
+      b.activityId !== undefined ? (String(b.activityId).trim() || null) : (existing?.activityId ?? null);
     const villageId =
-      b.villageId !== undefined ? (String(b.villageId).trim() || null) : existing.villageId;
+      b.villageId !== undefined ? (String(b.villageId).trim() || null) : (existing?.villageId ?? null);
     const geoLevel =
       b.geoLevel !== undefined && ['VILLAGE', 'TALUKA', 'DISTRICT', 'STATE'].includes(String(b.geoLevel))
         ? String(b.geoLevel)
-        : existing.geoLevel || 'VILLAGE';
-    const title = b.title !== undefined ? String(b.title).trim() : existing.title;
-    const unit = b.unit !== undefined ? String(b.unit).trim() || 'Count' : existing.unit;
-    const rawLevel = b.level !== undefined ? String(b.level) : existing.level;
+        : existing?.geoLevel || 'VILLAGE';
+    const title = b.title !== undefined ? String(b.title).trim() : (existing?.title ?? '');
+    const unit = b.unit !== undefined ? String(b.unit).trim() || 'Count' : (existing?.unit ?? 'Count');
+    const rawLevel = b.level !== undefined ? String(b.level) : (existing?.level ?? 'OUTPUT');
     const level = ['INPUT', 'ACTIVITY', 'OUTPUT', 'OUTCOME', 'IMPACT'].includes(rawLevel)
       ? rawLevel
-      : existing.level;
+      : (existing?.level ?? 'OUTPUT');
     const targetQuantity =
-      b.targetQuantity !== undefined ? Number(b.targetQuantity) : existing.targetQuantity;
+      b.targetQuantity !== undefined ? Number(b.targetQuantity) : (existing?.targetQuantity ?? 0);
     const targetBeneficiaries =
       b.targetBeneficiaries !== undefined
         ? Number(b.targetBeneficiaries)
-        : existing.targetBeneficiaries;
+        : (existing?.targetBeneficiaries ?? 0);
     const periodStart =
-      b.periodStart !== undefined ? String(b.periodStart).trim() : existing.periodStart;
+      b.periodStart !== undefined ? String(b.periodStart).trim() : (existing?.periodStart ?? '');
     const periodEnd =
-      b.periodEnd !== undefined ? String(b.periodEnd).trim() : existing.periodEnd;
+      b.periodEnd !== undefined ? String(b.periodEnd).trim() : (existing?.periodEnd ?? '');
+
+    if (!existing) {
+      const ownedElsewhere = db
+        .prepare(`SELECT id FROM targets WHERE id = ? AND organization_id != ?`)
+        .get(targetId, orgId) as { id: string } | undefined;
+      if (ownedElsewhere) {
+        res.status(404).json({ error: 'Indicator target not found' });
+        return;
+      }
+    }
 
     if (!projectId || title.length < 2) {
       res.status(400).json({ error: 'Project and target title (min 2 chars) are required' });
@@ -3378,26 +3383,50 @@ apiRouter.patch(
       return;
     }
 
-    db.prepare(
-      `UPDATE targets
-       SET project_id = ?, activity_id = ?, village_id = ?, geo_level = ?, level = ?, title = ?, unit = ?,
-           target_quantity = ?, target_beneficiaries = ?, period_start = ?, period_end = ?
-       WHERE id = ? AND organization_id = ?`
-    ).run(
-      projectId,
-      activityId,
-      villageId,
-      geoLevel,
-      level,
-      title,
-      unit,
-      targetQuantity,
-      targetBeneficiaries,
-      periodStart,
-      periodEnd,
-      targetId,
-      orgId
-    );
+    if (existing) {
+      db.prepare(
+        `UPDATE targets
+         SET project_id = ?, activity_id = ?, village_id = ?, geo_level = ?, level = ?, title = ?, unit = ?,
+             target_quantity = ?, target_beneficiaries = ?, period_start = ?, period_end = ?
+         WHERE id = ? AND organization_id = ?`
+      ).run(
+        projectId,
+        activityId,
+        villageId,
+        geoLevel,
+        level,
+        title,
+        unit,
+        targetQuantity,
+        targetBeneficiaries,
+        periodStart,
+        periodEnd,
+        targetId,
+        orgId
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO targets
+         (id, organization_id, project_id, activity_id, village_id, geo_level, level, title, unit,
+          target_quantity, target_beneficiaries, period_start, period_end, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        targetId,
+        orgId,
+        projectId,
+        activityId,
+        villageId,
+        geoLevel,
+        level,
+        title,
+        unit,
+        targetQuantity,
+        targetBeneficiaries,
+        periodStart,
+        periodEnd,
+        new Date().toISOString()
+      );
+    }
 
     db.prepare(
       `INSERT INTO audit_logs (id, organization_id, actor_id, action, entity_type, entity_id, details_json, created_at)
@@ -3432,7 +3461,13 @@ apiRouter.delete(
       .get(targetId, orgId) as { id: string; title: string; project_id: string } | undefined;
 
     if (!existing) {
-      res.status(404).json({ error: 'Indicator target not found' });
+      res.json({
+        ok: true,
+        deleted: true,
+        alreadyRemoved: true,
+        id: targetId,
+        removedActivityEntriesCount: 0,
+      });
       return;
     }
 

@@ -1168,7 +1168,7 @@ export function registerDynamicModuleRoutes(
       .get(id, orgId) as { id: string; name: string; donor_name: string } | undefined;
 
     if (!existing) {
-      res.status(404).json({ error: 'Grant not found' });
+      res.json({ ok: true, deleted: true, alreadyRemoved: true, id, deletedTransactionsCount: 0 });
       return;
     }
 
